@@ -9,6 +9,8 @@ qemu-system-x86_64 \
   -boot d \
   -nographic
   
+# wget -O alpine.iso https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/alpine-virt-3.20.2-x86_64.iso 
+# qemu-img create -f raw nvme_disk.img 100G
 # pkill -f "python3 -m http.server"
 # python3 -m http.server 8080 (in WSL)
 # ./run.sh root
@@ -17,9 +19,7 @@ qemu-system-x86_64 \
 # https://dl-cdn.alpinelinux.org/alpine/v3.19/main 
 # https://dl-cdn.alpinelinux.org/alpine/v3.19/community 
 # EOF
-# apk update && apk add build-base
-# apk add linux-headers
-# apk add nvme-cli
+# apk update && apk add build-base linux-headers nvme-cli pciutils
 # wget http://10.0.2.2:8080/main.c -O main.c
 # gcc main.c -o main
-# ./main /dev/nvme0n1
+# ./main /dev/nvme0n1 00:03.0

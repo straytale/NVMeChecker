@@ -96,7 +96,7 @@ int send_admin_cmd(int fd, struct nvme_passthru_cmd *cmd, U8 opcode, U32 nsid, v
 
 int main(int argc, char *argv[])
 {
-    const char *ctrl;
+    const char *ctrl, *bdf;
     int fd;
     struct nvme_passthru_cmd adm_cmd;
     void* payload;
@@ -108,12 +108,13 @@ int main(int argc, char *argv[])
     SET_BIT(supported_log_pages, sizeof(supported_log_pages), LID_TLMY_HOST_INIT_LOG);
     SET_BIT(supported_log_pages, sizeof(supported_log_pages), LID_SMART_INFO_EXT);
 
-    if (argc != 2U)
+    if (argc != 3U)
     {
         ASSERT("invalid number of arguments");
     }
 
     ctrl = argv[1];
+    bdf  = argv[2];
     fd = open(ctrl, O_RDWR);
     if (fd < 0) 
     {
