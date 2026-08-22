@@ -13,6 +13,8 @@ typedef unsigned short     U16;
 typedef unsigned int       U32;
 typedef unsigned long long U64;
 
+#define DEBUG_MODE  (1U)
+
 #define TRUE  (1U)
 #define FALSE (0U)
 #define NONE  (0U)
@@ -24,14 +26,13 @@ typedef unsigned long long U64;
 #define SET_BIT(X, type, bit_num)       ((X[bit_num / type]) |= (1U << (bit_num % type)))
 #define CHK_BIT(X, type, bit_num)       (((X[bit_num / type]) & (1U << (bit_num % type))) != 0U)
 
-
-
 #define ASSERT(fmt, ...) \
     do { \
         fprintf(stderr, "[ASSERT] " fmt "\n\r", ##__VA_ARGS__); \
         while (1); \
     } while (0)
 
+#if DEBUG_MODE
 #define INFO(fmt, ...) \
     do { \
         fprintf(stdout, "[INFO] " fmt "\n\r", ##__VA_ARGS__); \
@@ -42,7 +43,12 @@ typedef unsigned long long U64;
         fprintf(stdout, "[WARN] " fmt "\n\r", ##__VA_ARGS__); \
     } while (0)
 
-// nvme spec 2.1
+#else
+#define INFO(fmt, ...)
+#define WARN(fmt, ...)
+#endif
+
+// NVMe Spec 2.1
 #define IDENTIFY_OPCODE       (0x06U)
 #define     CNS_IDENTIFY_NS          (0x00U)
 #define     CNS_IDENTIFY_CTRL        (0x01U)
@@ -52,14 +58,29 @@ typedef unsigned long long U64;
 #define     LID_ERROR_INFO           (0x01U)
 #define     LID_SMART_INFO           (0x02U)
 #define     LID_DEVICE_SELF_TEST     (0x06U)
-#define     LID_TLMY_HOST_INIT_LOG   (0x07U) // ocp spec
+#define     LID_TLMY_HOST_INIT_LOG   (0x07U) // OCP Spec
 #define     LID_PERSISTENT_EVENT_LOG (0x0DU)
-#define     LID_SMART_INFO_EXT       (0xC0U) // ocp spec
-#define     LID_TLMY_STRING          (0xC9U) // ocp spec
+#define     LID_SMART_INFO_EXT       (0xC0U) // OCP Spec
+#define     LID_TLMY_STRING          (0xC9U) // OCP Spec
+
+struct analysis_info
+{
+    /* identify controller data */
+    U8  vid[2U];       // PCI Vendor ID
+    U8  ssvid[2U];     // PCI Subsystem Vendor ID
+    U8  sn[20U];       // Serial Number
+    U8  mn[40U];       // Model Number
+    U8  fr[8U];        // Firmware Revision
+
+    /* identify namespace data */
+    U8  nsze[8U];      // Namespace Size (Total LBA Capacity)
+    U8  ncap[8U];      // Namespace Capacity (Maximum Allocatable LBA)
+    U8  nuse[8U];      // Namespace Utilization (Current Allocated LBA)
+    U8  nvmcap[16U];   // NVM Capacity (Total bytes allocated to NS)
+};
 
 struct identify_ctrl_data
 {
-    /* Controller Capabilities and Features (Bytes 0000 - 0255) */
     U8  vid[2U];       // [01:00] PCI Vendor ID
     U8  ssvid[2U];     // [03:02] PCI Subsystem Vendor ID
     U8  sn[20U];       // [23:04] Serial Number
@@ -90,8 +111,6 @@ struct identify_ctrl_data
     U8  nvmsr[2U];     // [253:252] NVM Subsystem Report
     U8  vwc;           // [254:254] Volatile Write Cache
     U8  rsv255;        // [255:255] Reserved
-
-    /* Admin Command Support Attributes (Bytes 0256 - 0511) */
     U8  oacs[2U];      // [257:256] Optional Admin Command Support
     U8  acl;           // [258:258] Abort Command Limit
     U8  aerl;          // [259:259] Asynchronous Event Request Limit
@@ -129,8 +148,6 @@ struct identify_ctrl_data
     U8  rsv356[10U];   // [365:356] Reserved
     U8  megcap[16U];   // [381:366] Max Endurance Group Capacity
     U8  rsv382[130U];  // [511:382] Reserved
-
-    /* NVM Command Set Attributes (Bytes 0512 - 0703) */
     U8  sqes;          // [512:512] Submission Queue Entry Size
     U8  cqes;          // [513:513] Completion Queue Entry Size
     U8  maxcmd[2U];    // [515:514] Maximum Outstanding Commands
@@ -149,8 +166,6 @@ struct identify_ctrl_data
     U8  mnan[4U];      // [543:540] Maximum Number of Allowed Namespaces
     U8  subnqn[256U];  // [799:544] NVM Subsystem NVMe Qualified Name (NQN)
     U8  rsv800[224U];  // [1023:800] Reserved
-
-    /* I/O Command Set Attributes & NVMe over Fabrics Attributes (Bytes 1024 - 2047) */
     U8  rsv1024[768U]; // [1791:1024] Reserved for I/O Command Set Attributes
     U8  ioccsz[4U];    // [1795:1792] I/O Queue Command Capsule Supported Size
     U8  iorcsz[4U];    // [1799:1796] I/O Queue Response Capsule Supported Size
@@ -159,17 +174,12 @@ struct identify_ctrl_data
     U8  msdbd;         // [1803:1803] Maximum SGL Data Block Descriptors
     U8  ofcs[2U];      // [1805:1804] Optional Fabric Commands Support
     U8  rsv1806[242U]; // [2047:1806] Reserved for Fabrics
-
-    /* Power State Descriptors (Bytes 2048 - 3071) */
     U8  psd[32U][32U]; // [3071:2048] Power State Descriptors (32 * 32 Bytes)
-
-    /* Vendor Specific (Bytes 3072 - 4095) */
     U8  vs[1024U];     // [4095:3072] Vendor Specific Data
 };
 
 struct identify_ns_data
 {
-    /* Namespace Size and Capabilities (Bytes 0000 - 0063) */
     U8  nsze[8U];      // [07:00] Namespace Size (Total LBA Capacity)
     U8  ncap[8U];      // [15:08] Namespace Capacity (Maximum Allocatable LBA)
     U8  nuse[8U];      // [23:16] Namespace Utilization (Current Allocated LBA)
@@ -191,8 +201,6 @@ struct identify_ns_data
     U8  nabspf[2U];    // [45:44] Namespace Atomic Boundary Size Power Fail
     U8  noiob[2U];     // [47:46] Namespace Optimal I/O Boundary
     U8  nvmcap[16U];   // [63:48] NVM Capacity (Total bytes allocated to NS)
-
-    /* NVM Set and Endurance Group Identifiers (Bytes 0064 - 0095) */
     U8  npwg[2U];      // [65:64] Namespace Preferred Write Granularity
     U8  npwa[2U];      // [67:66] Namespace Preferred Write Alignment
     U8  npdg[2U];      // [69:68] Namespace Preferred Deallocate Granularity
@@ -203,22 +211,14 @@ struct identify_ns_data
     U8  msrc[1U];      // [80:80] Maximum Source Range Count (Copy)
     U8  rsv81[11U];    // [91:81] Reserved
     U8  anagrpid[4U];  // [95:92] ANA Group Identifier
-
-    /* Namespace Identification and Attributes (Bytes 0096 - 0127) */
     U8  rsv96[3U];     // [98:96] Reserved
     U8  nsattr;        // [99:99] Namespace Attributes
     U8  nsetid[2U];    // [101:100] NVM Set Identifier
     U8  endgid[2U];    // [103:102] Endurance Group Identifier
     U8  nguid[16U];    // [119:104] Namespace Globally Unique Identifier
     U8  eui64[8U];     // [127:120] IEEE Extended Unique Identifier (64-bit)
-
-    /* LBA Format Support List (Bytes 0128 - 0191) */
     U8  lbaf[16U][4U]; // [191:128] LBA Format 0 ~ 15 Support
-
-    /* Extended LBA Format Support List (Bytes 0192 - 0383) */
     U8  rsv192[192U];  // [383:192] Reserved for Extended LBA Formats / Future Specs
-
-    /* Vendor Specific (Bytes 0384 - 4095) */
     U8  vs[3712U];     // [4095:0384] Vendor Specific Data
 };
 
@@ -261,10 +261,28 @@ int send_admin_cmd(int fd, struct nvme_passthru_cmd *cmd, U8 opcode, U32 nsid, v
     return status;
 }
 
+void print_info(struct analysis_info *info)
+{
+    if (info == NULL)
+    {
+        ASSERT("invalid input parameters");
+    }
+    INFO("PCI Vendor ID: 0x%02x%02x", info->vid[1U], info->vid[0U]);
+    INFO("PCI Subsystem Vendor ID: 0x%02x%02x", info->ssvid[1U], info->ssvid[0U]);
+    INFO("Serial Number: %.*s", (U8)sizeof(info->sn), info->sn);
+    INFO("Model Number: %.*s", (U8)sizeof(info->mn), info->mn);
+    INFO("Firmware Revision: %.*s", (U8)sizeof(info->fr), info->fr);
+    INFO("Namespace size: 0x%02x%02x%02x%02x%02x%02x%02x%02x", info->nsze[7U], info->nsze[6U], info->nsze[5U], info->nsze[4U], info->nsze[3U], info->nsze[2U], info->nsze[1U], info->nsze[0U]);
+    INFO("Namespace capacity: 0x%02x%02x%02x%02x%02x%02x%02x%02x", info->ncap[7U], info->ncap[6U], info->ncap[5U], info->ncap[4U], info->ncap[3U], info->ncap[2U], info->ncap[1U], info->ncap[0U]);
+    INFO("Namespace utilization: 0x%02x%02x%02x%02x%02x%02x%02x%02x", info->nuse[7U], info->nuse[6U], info->nuse[5U], info->nuse[4U], info->nuse[3U], info->nuse[2U], info->nuse[1U], info->nuse[0U]);
+    INFO("NVM Capacity: 0x%02x%02x%02x%02x%02x%02x%02x%02x", info->nvmcap[7U], info->nvmcap[6U], info->nvmcap[5U], info->nvmcap[4U], info->nvmcap[3U], info->nvmcap[2U], info->nvmcap[1U], info->nvmcap[0U]);
+}
+
 int main(int argc, char *argv[])
 {
     const char *ctrl, *bdf;
     int fd;
+    struct analysis_info info;
     struct nvme_passthru_cmd adm_cmd;
     void* payload;
     U32 payload_len = LC_IN_BYTES;
@@ -272,8 +290,10 @@ int main(int argc, char *argv[])
     U32 supported_log_pages[8] = {0U}; // 256 bits, each bit represents a log page
     U32 dw10, dw11, dw12, dw13, timeout_ms, numdl;
     
+#if DEBUG_MODE
     SET_BIT(supported_log_pages, sizeof(supported_log_pages), LID_TLMY_HOST_INIT_LOG);
     SET_BIT(supported_log_pages, sizeof(supported_log_pages), LID_SMART_INFO_EXT);
+#endif
 
     if (argc != 3U)
     {
@@ -287,10 +307,12 @@ int main(int argc, char *argv[])
     {
         ASSERT("opening device failed");
     }
+#if DEBUG_MODE
     else
     {
         INFO("device opened successfully");
     }
+#endif
 
     payload = malloc(payload_len);
     if (payload == NULL)
@@ -301,10 +323,11 @@ int main(int argc, char *argv[])
     // identify ctrl
     if (send_admin_cmd(fd, &adm_cmd, IDENTIFY_OPCODE, NONE, payload, payload_len, CNS_IDENTIFY_CTRL, NONE, NONE, NONE, NONE) == 0)
     {
-        // INFO("PCI Vendor ID: 0x%04x", ((struct identify_ctrl_data*)payload)->vid[0] | (((struct identify_ctrl_data*)payload)->vid[1] << 8U));
-        // INFO("Serial Number: %.20s", ((struct identify_ctrl_data*)payload)->sn);
-        // INFO("Model Number: %.40s", ((struct identify_ctrl_data*)payload)->mn);
-        // INFO("FW version: %.8s", ((struct identify_ctrl_data*)payload)->fr);
+        memcpy(&info.vid, ((struct identify_ctrl_data*)payload)->vid, sizeof(info.vid));
+        memcpy(&info.ssvid, ((struct identify_ctrl_data*)payload)->ssvid, sizeof(info.ssvid));
+        memcpy(&info.sn, ((struct identify_ctrl_data*)payload)->sn, sizeof(info.sn));
+        memcpy(&info.mn, ((struct identify_ctrl_data*)payload)->mn, sizeof(info.mn));
+        memcpy(&info.fr, ((struct identify_ctrl_data*)payload)->fr, sizeof(info.fr));
         num_of_ns = ((struct identify_ctrl_data*)payload)->nn[0] | (((struct identify_ctrl_data*)payload)->nn[1] << 8U) | (((struct identify_ctrl_data*)payload)->nn[2] << 16U) | (((struct identify_ctrl_data*)payload)->nn[3] << 24U);
     }
 
@@ -313,13 +336,10 @@ int main(int argc, char *argv[])
     {
         if (send_admin_cmd(fd, &adm_cmd, IDENTIFY_OPCODE, 1U, payload, payload_len, CNS_IDENTIFY_NS, NONE, NONE, NONE, NONE) == 0)
         {
-            // U64 nsze, ncap, nuse;
-            // memcpy(&nsze, ((struct identify_ns_data*)payload)->nsze, sizeof(U64));
-            // memcpy(&ncap, ((struct identify_ns_data*)payload)->ncap, sizeof(U64));
-            // memcpy(&nuse, ((struct identify_ns_data*)payload)->nuse, sizeof(U64));
-            // INFO("Namespace Size: 0x%llx", nsze);
-            // INFO("Namespace Capacity: 0x%llx", ncap);
-            // INFO("Namespace Utilization: 0x%llx", nuse);
+            memcpy(&info.nsze, ((struct identify_ns_data*)payload)->nsze, sizeof(U64));
+            memcpy(&info.ncap, ((struct identify_ns_data*)payload)->ncap, sizeof(U64));
+            memcpy(&info.nuse, ((struct identify_ns_data*)payload)->nuse, sizeof(U64));
+            memcpy(&info.nvmcap, ((struct identify_ns_data*)payload)->nvmcap, sizeof(U64));
         }
     }
 
@@ -380,7 +400,10 @@ int main(int argc, char *argv[])
         }
     }
 
+    print_info(&info);
+
     free((void*)payload);
     close(fd);
+
     INFO("device closed successfully");
 }
