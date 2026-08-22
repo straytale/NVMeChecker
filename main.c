@@ -289,11 +289,6 @@ int main(int argc, char *argv[])
     U32 num_of_ns = 1U;
     U32 supported_log_pages[8] = {0U}; // 256 bits, each bit represents a log page
     U32 dw10, dw11, dw12, dw13, timeout_ms, numdl;
-    
-#if DEBUG_MODE
-    SET_BIT(supported_log_pages, sizeof(supported_log_pages), LID_TLMY_HOST_INIT_LOG);
-    SET_BIT(supported_log_pages, sizeof(supported_log_pages), LID_SMART_INFO_EXT);
-#endif
 
     if (argc != 3U)
     {
@@ -348,16 +343,13 @@ int main(int argc, char *argv[])
     dw10  = (numdl << 16) | LID_SUP_LOG_PAGES;
     if (send_admin_cmd(fd, &adm_cmd, GET_LOG_PAGE_OPCODE, NONE, payload, payload_len, dw10, NONE, NONE, NONE, NONE) == 0)
     {
-        // TODO: parse supported log pages data
-        // TODO: set supported_log_pages variable based on the parsed data
-    }
-
-    // get error info log page
-    numdl = 64U / DW_IN_BYTES - 1U;
-    dw10  = (numdl << 16) | LID_ERROR_INFO;
-    if (send_admin_cmd(fd, &adm_cmd, GET_LOG_PAGE_OPCODE, NONE, payload, payload_len, dw10, NONE, NONE, NONE, NONE) == 0)
-    {
-        // TODO: parse error info log page data
+        for (U16 i = 0U ; i <= 0xFFU ; i++)
+        {
+            if (((U8 *)payload)[i * 4U] & 1U)
+            {
+                SET_BIT(supported_log_pages, sizeof(supported_log_pages), i);
+            }
+        }
     }
 
     // get smart log page
