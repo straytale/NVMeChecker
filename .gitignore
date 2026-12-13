@@ -1,6 +1,8 @@
 # Build artifacts
 nvme_checker
 main
+tests/test_parse
+tests/synthetic_demo
 *.o
 *.a
 *.so

@@ -10,22 +10,13 @@
 #include <errno.h>
 #include <linux/nvme_ioctl.h>
 
-/* Fixed-width aliases from <stdint.h>. U64 must be uint64_t (not
- * unsigned long long) so that PRIu64 format specifiers match the
- * argument type on every platform; mixing the two is a -Wformat
- * mismatch (e.g. %lu vs unsigned long long on Linux LP64). */
-typedef uint8_t  U8;
-typedef uint16_t U16;
-typedef uint32_t U32;
-typedef uint64_t U64;
+#include "nvme_parse.h"
 
-/* The 128-bit capacity fields (TNVMCAP/UNVMCAP/NVMCAP) are parsed
- * with unsigned __int128, a GCC/Clang extension on 64-bit targets.
- * Fail early with a clear message elsewhere instead of producing
- * confusing errors at each use site. */
-#if !defined(__SIZEOF_INT128__)
-#error "NVMeChecker requires a 64-bit GCC/Clang target with unsigned __int128 support"
-#endif
+/* Fixed-width aliases (U8/U16/U32/U64), the little-endian field
+ * helpers and the log-page parsers live in nvme_parse.h/.c so the
+ * parsing logic can be unit-tested without hardware. U64 is
+ * uint64_t (not unsigned long long) so that PRIu64 format
+ * specifiers match the argument type on every platform. */
 
 /* DEBUG_MODE can be overridden at build time, e.g. -DDEBUG_MODE=0.
  * INFO/WARN are user-facing output and stay enabled regardless of
@@ -276,82 +267,11 @@ _Static_assert(sizeof(struct identify_ctrl_data) == 4096U,
 _Static_assert(sizeof(struct identify_ns_data) == 4096U,
                "identify_ns_data must be exactly 4096 bytes");
 
-/* ---- little-endian field helpers ------------------------------------ */
+/* ---- capacity printing helpers --------------------------------------- */
 
-static U16 le16_from_bytes(const U8 *p)
-{
-    return (U16)(((U16)p[0]) | ((U16)p[1] << 8U));
-}
-
-static U32 le32_from_bytes(const U8 *p)
-{
-    U32 value = 0U;
-    int i;
-
-    for (i = 3; i >= 0; i--)
-    {
-        value = (U32)((value << 8U) | (U32)p[i]);
-    }
-    return value;
-}
-
-static U64 le64_from_bytes(const U8 *p)
-{
-    U64 value = 0U;
-    int i;
-
-    for (i = 7; i >= 0; i--)
-    {
-        value = (value << 8U) | (U64)p[i];
-    }
-    return value;
-}
-
-/* Parse a 128-bit little-endian field (e.g. TNVMCAP, UNVMCAP, NVMCAP)
- * without truncating it to 64 bits. unsigned __int128 is a GCC/Clang
- * extension available on 64-bit targets. */
-static unsigned __int128 le128_from_bytes(const U8 *p)
-{
-    unsigned __int128 value = 0;
-    int i;
-
-    for (i = 15; i >= 0; i--)
-    {
-        value = (value << 8U) | (unsigned __int128)p[i];
-    }
-    return value;
-}
-
-static void format_u128(unsigned __int128 value, char *buf, size_t buf_len)
-{
-    char tmp[48];
-    size_t pos = 0U;
-    size_t out = 0U;
-
-    if (buf == NULL || buf_len == 0U)
-    {
-        return;
-    }
-    if (value == 0)
-    {
-        snprintf(buf, buf_len, "0");
-        return;
-    }
-    while (value > 0 && pos < sizeof(tmp))
-    {
-        tmp[pos] = (char)('0' + (int)(value % 10U));
-        pos++;
-        value /= 10U;
-    }
-    while (pos > 0U && out + 1U < buf_len)
-    {
-        pos--;
-        buf[out] = tmp[pos];
-        out++;
-    }
-    buf[out] = '\0';
-}
-
+/* The 128-bit capacity fields (TNVMCAP/UNVMCAP/NVMCAP) are parsed
+ * with le128_from_bytes() from nvme_parse.c, without truncating
+ * them to 64 bits. */
 static void print_u128_value(const char *label, unsigned __int128 value)
 {
     char dec[64];
@@ -464,6 +384,127 @@ int send_admin_cmd(int fd, struct nvme_passthru_cmd *cmd, U8 opcode, U32 nsid, v
     return status;
 }
 
+/* Fetch len bytes of log page lid at byte offset into buf.
+ * NUMD (dw10[31:16] | dw11[15:0]) is the zero-based dword count;
+ * the Log Page Offset goes in dw12 (lower) and dw13 (upper).
+ * Returns 0 on success, non-zero otherwise (send_admin_cmd status). */
+static int get_log_page(int fd, struct nvme_passthru_cmd *cmd, U8 lid, U32 nsid,
+                        void *buf, U32 len, U64 offset)
+{
+    U32 numd;
+    U32 dw10;
+    U32 dw11;
+
+    if (len == 0U || (len % DW_IN_BYTES) != 0U)
+    {
+        fprintf(stderr, "[ERROR] get_log_page: length %u is not a positive multiple of 4\n", len);
+        return -1;
+    }
+    numd = len / DW_IN_BYTES - 1U;
+    dw10 = ((numd & 0xFFFFU) << 16U) | (U32)lid;
+    dw11 = (numd >> 16U) & 0xFFFFU;
+    return send_admin_cmd(fd, cmd, GET_LOG_PAGE_OPCODE, nsid, buf, len, dw10, dw11,
+                          (U32)(offset & 0xFFFFFFFFU), (U32)(offset >> 32U), NONE);
+}
+
+/* Upper bound accepted for the PEL Total Log Length. Real PELs are
+ * far smaller; the cap only guards against a corrupt TLL value
+ * causing a huge allocation. */
+#define PEL_MAX_LOG_BYTES (16U * 1024U * 1024U)
+#define PEL_FETCH_CHUNK   4096U
+
+/* Fetch and parse the Persistent Event Log: read the 512-byte
+ * header first, then fetch the remaining TLL bytes in chunks using
+ * the Log Page Offset, and summarize the events. Returns 0 when
+ * the header was fetched (event truncation is reported, not fatal),
+ * -1 when the header fetch itself failed. */
+static int check_persistent_event_log(int fd, struct nvme_passthru_cmd *cmd)
+{
+    U8 *log_buf;
+    size_t fetched = PEL_HEADER_LEN;
+    struct pel_header header;
+    struct pel_summary summary;
+    size_t header_len;
+
+    log_buf = malloc(PEL_HEADER_LEN);
+    if (log_buf == NULL)
+    {
+        fprintf(stderr, "[ERROR] failed to allocate PEL header buffer: %s\n", strerror(errno));
+        return -1;
+    }
+    if (get_log_page(fd, cmd, LID_PERSISTENT_EVENT_LOG, NONE, log_buf,
+                     PEL_HEADER_LEN, 0U) != 0)
+    {
+        fprintf(stderr, "[ERROR] Get Persistent Event Log header (LID 0x%02x) failed\n",
+                LID_PERSISTENT_EVENT_LOG);
+        free(log_buf);
+        return -1;
+    }
+    if (parse_pel_header(log_buf, PEL_HEADER_LEN, &header) != 0)
+    {
+        fprintf(stderr, "[ERROR] failed to parse Persistent Event Log header\n");
+        free(log_buf);
+        return -1;
+    }
+
+    if (header.total_log_length > PEL_HEADER_LEN &&
+        header.total_log_length <= PEL_MAX_LOG_BYTES)
+    {
+        U8 *full = realloc(log_buf, (size_t)header.total_log_length);
+
+        if (full == NULL)
+        {
+            WARN("failed to allocate %llu-byte PEL buffer; summarizing the header only",
+                 (unsigned long long)header.total_log_length);
+        }
+        else
+        {
+            log_buf = full;
+            while (fetched < (size_t)header.total_log_length)
+            {
+                size_t remaining = (size_t)header.total_log_length - fetched;
+                U32 chunk = (remaining > PEL_FETCH_CHUNK) ? PEL_FETCH_CHUNK : (U32)remaining;
+
+                /* Log page transfers are dword-granular; round the
+                 * final chunk up and clamp the byte count after. */
+                chunk = (chunk + DW_IN_BYTES - 1U) & ~(DW_IN_BYTES - 1U);
+                if (get_log_page(fd, cmd, LID_PERSISTENT_EVENT_LOG, NONE,
+                                 log_buf + fetched, chunk, (U64)fetched) != 0)
+                {
+                    WARN("PEL fetch stopped at %zu of %llu bytes; summarizing the partial log",
+                         fetched, (unsigned long long)header.total_log_length);
+                    break;
+                }
+                fetched += chunk;
+                if (fetched > (size_t)header.total_log_length)
+                {
+                    fetched = (size_t)header.total_log_length;
+                }
+            }
+        }
+    }
+    else if (header.total_log_length > PEL_MAX_LOG_BYTES)
+    {
+        WARN("PEL Total Log Length %llu exceeds the %u-byte sanity cap; summarizing the header only",
+             (unsigned long long)header.total_log_length, PEL_MAX_LOG_BYTES);
+    }
+
+    header_len = (header.log_header_length >= PEL_HEADER_LEN &&
+                  (size_t)header.log_header_length <= fetched)
+                     ? (size_t)header.log_header_length
+                     : (size_t)PEL_HEADER_LEN;
+    if (parse_pel_events(log_buf, fetched, header_len,
+                         header.total_number_of_events, &summary) != 0)
+    {
+        fprintf(stderr, "[ERROR] failed to parse Persistent Event Log events\n");
+        free(log_buf);
+        return -1;
+    }
+    print_pel_summary(stdout, &header, &summary, fetched);
+    free(log_buf);
+    return 0;
+}
+
 int print_info(struct analysis_info *info)
 {
     if (info == NULL)
@@ -525,6 +566,8 @@ static void print_usage(const char *prog)
     fprintf(stderr, "Usage: %s <nvme-device> <bdf>\n", prog);
     fprintf(stderr, "  <nvme-device>  NVMe device path, e.g. /dev/nvme0n1 (requires root/sudo)\n");
     fprintf(stderr, "  <bdf>          PCI BDF, e.g. 00:03.0 (currently informational only)\n");
+    fprintf(stderr, "Exit codes: 0 = health PASS, 1 = execution error (checks incomplete),\n");
+    fprintf(stderr, "            2 = health WARN, 3 = health FAIL\n");
 }
 
 int main(int argc, char *argv[])
@@ -539,8 +582,14 @@ int main(int argc, char *argv[])
     U32 target_nsid = DEFAULT_NSID;
     U32 supported_log_pages[8] = {0U}; // 256 bits, each bit represents a log page
     bool supported_known = false;
-    U32 dw10, numdl;
-    int result = EXIT_SUCCESS;
+    /* Exit-code model: an execution error (a check could not run)
+     * yields exit 1 and takes precedence; otherwise the SMART
+     * health verdict decides (PASS 0, WARN 2, FAIL 3). When SMART
+     * is unavailable there is no verdict, which is itself an
+     * execution error. */
+    bool exec_error = false;
+    bool have_verdict = false;
+    enum health_verdict verdict = HEALTH_PASS;
 
     if (argc != 3)
     {
@@ -629,15 +678,13 @@ int main(int argc, char *argv[])
         else
         {
             fprintf(stderr, "[ERROR] Identify Namespace (NSID %u) failed\n", target_nsid);
-            result = EXIT_FAILURE;
+            exec_error = true;
         }
     }
 
     /* Get Supported Log Pages (LID 00h, 1024 bytes: 256 entries of
      * 4 bytes, bit 0 of each entry means "supported"). */
-    numdl = 1024U / DW_IN_BYTES - 1U;
-    dw10  = (numdl << 16) | LID_SUP_LOG_PAGES;
-    if (send_admin_cmd(fd, &adm_cmd, GET_LOG_PAGE_OPCODE, NONE, payload, 1024U, dw10, NONE, NONE, NONE, NONE) == 0)
+    if (get_log_page(fd, &adm_cmd, LID_SUP_LOG_PAGES, NONE, payload, 1024U, 0U) == 0)
     {
         U16 i;
 
@@ -654,7 +701,7 @@ int main(int argc, char *argv[])
     {
         fprintf(stderr, "[ERROR] Get Supported Log Pages (LID 0x%02x) failed; support checks will be skipped\n",
                 LID_SUP_LOG_PAGES);
-        result = EXIT_FAILURE;
+        exec_error = true;
     }
 
     /* Get SMART/Health Information log page (LID 02h).
@@ -666,112 +713,118 @@ int main(int argc, char *argv[])
      * same explicit NSID as Identify Namespace above. */
     if (supported_known && !CHK_BIT(supported_log_pages, LOG_PAGE_BITS_PER_WORD, LID_SMART_INFO))
     {
-        INFO("SMART/Health log page (LID 0x%02x) is not reported as supported; skipping", LID_SMART_INFO);
+        INFO("SMART/Health log page (LID 0x%02x) is not reported as supported; no health verdict is possible", LID_SMART_INFO);
+        exec_error = true;
     }
     else
     {
-        numdl = 512U / DW_IN_BYTES - 1U;
-        dw10  = (numdl << 16) | LID_SMART_INFO;
-        if (send_admin_cmd(fd, &adm_cmd, GET_LOG_PAGE_OPCODE, target_nsid, payload, 512U, dw10, NONE, NONE, NONE, NONE) == 0)
+        if (get_log_page(fd, &adm_cmd, LID_SMART_INFO, target_nsid, payload, SMART_LOG_LEN, 0U) == 0)
         {
-            INFO("SMART/Health log page fetched for NSID %u (512 bytes); parsing is not implemented yet", target_nsid);
-            /* TODO: parse SMART/Health log page data (temperature,
-             * available spare, percentage used, power-on hours, etc.).
-             * The fetched bytes in payload are intentionally not used
-             * yet; the next command overwrites payload. */
+            struct smart_health smart;
+            struct health_assessment assessment;
+
+            if (parse_smart_health((const U8 *)payload, SMART_LOG_LEN, &smart) == 0 &&
+                assess_smart_health(&smart, &assessment) == 0)
+            {
+                print_smart_health(stdout, &smart, &assessment);
+                verdict = assessment.verdict;
+                have_verdict = true;
+            }
+            else
+            {
+                fprintf(stderr, "[ERROR] failed to parse SMART/Health log page data\n");
+                exec_error = true;
+            }
         }
         else
         {
             fprintf(stderr, "[ERROR] Get SMART/Health log page (LID 0x%02x, NSID %u) failed\n",
                     LID_SMART_INFO, target_nsid);
-            result = EXIT_FAILURE;
+            exec_error = true;
         }
     }
 
-    /* Get Persistent Event Log (LID 0Dh). The full PEL flow first
-     * reads the log header to obtain the Total Log Length (TLL) and
-     * then fetches the complete log; only the first 512 bytes are
-     * fetched here. */
+    /* Get Persistent Event Log (LID 0Dh): read the header for the
+     * Total Log Length, fetch the complete log in chunks, and
+     * summarize the events by type (per-type payloads are listed
+     * by type and length, not decoded). */
     if (supported_known && !CHK_BIT(supported_log_pages, LOG_PAGE_BITS_PER_WORD, LID_PERSISTENT_EVENT_LOG))
     {
         INFO("Persistent Event Log (LID 0x%02x) is not reported as supported; skipping", LID_PERSISTENT_EVENT_LOG);
     }
-    else
+    else if (check_persistent_event_log(fd, &adm_cmd) != 0)
     {
-        numdl = 512U / DW_IN_BYTES - 1U;
-        dw10  = (numdl << 16) | LID_PERSISTENT_EVENT_LOG;
-        if (send_admin_cmd(fd, &adm_cmd, GET_LOG_PAGE_OPCODE, NONE, payload, 512U, dw10, NONE, NONE, NONE, NONE) == 0)
-        {
-            INFO("Persistent Event Log header fetched (512 bytes); parsing is not implemented yet");
-            /* TODO: read TLL from the PEL header, fetch the full log,
-             * and parse the event entries. The fetched bytes in
-             * payload are intentionally not used yet; the next
-             * command overwrites payload. */
-        }
-        else
-        {
-            fprintf(stderr, "[ERROR] Get Persistent Event Log (LID 0x%02x) failed\n",
-                    LID_PERSISTENT_EVENT_LOG);
-            result = EXIT_FAILURE;
-        }
+        exec_error = true;
     }
 
     if (CHK_BIT(supported_log_pages, LOG_PAGE_BITS_PER_WORD, LID_TLMY_HOST_INIT_LOG))
     {
-        /* Get Telemetry Host-Initiated log page (LID 07h, OCP). */
-        numdl = 512U / DW_IN_BYTES - 1U;
-        dw10  = (numdl << 16) | LID_TLMY_HOST_INIT_LOG;
-        if (send_admin_cmd(fd, &adm_cmd, GET_LOG_PAGE_OPCODE, NONE, payload, 512U, dw10, NONE, NONE, NONE, NONE) == 0)
+        /* Get Telemetry Host-Initiated log page (LID 07h, OCP).
+         * Fetch-only: telemetry data areas are vendor-defined and
+         * are not decoded by this tool. */
+        if (get_log_page(fd, &adm_cmd, LID_TLMY_HOST_INIT_LOG, NONE, payload, 512U, 0U) == 0)
         {
-            INFO("Telemetry Host-Initiated log page fetched (512 bytes); parsing is not implemented yet");
-            /* TODO: parse Telemetry Host-Initiated log page data.
-             * The fetched bytes in payload are intentionally not
-             * used yet; the next command overwrites payload. */
+            INFO("Telemetry Host-Initiated log page fetched (512 bytes); telemetry contents are vendor-defined and are not decoded");
         }
         else
         {
             fprintf(stderr, "[ERROR] Get Telemetry Host-Initiated log page (LID 0x%02x) failed\n",
                     LID_TLMY_HOST_INIT_LOG);
-            result = EXIT_FAILURE;
+            exec_error = true;
         }
     }
 
     if (CHK_BIT(supported_log_pages, LOG_PAGE_BITS_PER_WORD, LID_SMART_INFO_EXT))
     {
-        /* Get OCP SMART Extended log page (LID C0h, OCP). */
-        numdl = 512U / DW_IN_BYTES - 1U;
-        dw10  = (numdl << 16) | LID_SMART_INFO_EXT;
-        if (send_admin_cmd(fd, &adm_cmd, GET_LOG_PAGE_OPCODE, NONE, payload, 512U, dw10, NONE, NONE, NONE, NONE) == 0)
+        /* Get OCP SMART Extended log page (LID C0h) and parse it
+         * with the OCP Datacenter SSD layout. The parser reports
+         * whether the page GUID matches the OCP C0h GUID; a
+         * mismatch warns that the layout may be vendor-specific. */
+        if (get_log_page(fd, &adm_cmd, LID_SMART_INFO_EXT, NONE, payload, OCP_SMART_EXT_LEN, 0U) == 0)
         {
-            INFO("OCP SMART Extended log page fetched (512 bytes); parsing is not implemented yet");
-            /* TODO: check whether this log page is defined by the
-             * OCP spec for this device, then parse the log page data
-             * (including the error recovery fields). The fetched
-             * bytes in payload are intentionally not used yet. */
+            struct ocp_smart_ext ext;
+
+            if (parse_ocp_smart_ext((const U8 *)payload, OCP_SMART_EXT_LEN, &ext) == 0)
+            {
+                print_ocp_smart_ext(stdout, &ext);
+            }
+            else
+            {
+                fprintf(stderr, "[ERROR] failed to parse OCP SMART Extended log page data\n");
+                exec_error = true;
+            }
         }
         else
         {
             fprintf(stderr, "[ERROR] Get OCP SMART Extended log page (LID 0x%02x) failed\n",
                     LID_SMART_INFO_EXT);
-            result = EXIT_FAILURE;
+            exec_error = true;
         }
     }
 
     if (print_info(&info) != 0)
     {
-        result = EXIT_FAILURE;
+        exec_error = true;
     }
 
     free(payload);
     if (close(fd) < 0)
     {
         fprintf(stderr, "[ERROR] failed to close device '%s': %s\n", ctrl, strerror(errno));
-        result = EXIT_FAILURE;
+        exec_error = true;
     }
     else
     {
         INFO("Device closed successfully");
     }
 
-    return result;
+    if (exec_error || !have_verdict)
+    {
+        INFO("Overall result: execution error (exit code %d); checks are incomplete",
+             NVME_CHECKER_EXIT_EXEC_ERROR);
+        return NVME_CHECKER_EXIT_EXEC_ERROR;
+    }
+    INFO("Overall result: health %s (exit code %d)", health_verdict_name(verdict),
+         health_verdict_exit_code(verdict));
+    return health_verdict_exit_code(verdict);
 }
