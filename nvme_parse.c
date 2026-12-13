@@ -115,6 +115,56 @@ static void print_u128_bytes_line(FILE *out, const char *label, unsigned __int12
 }
 
 /* =====================================================================
+ * Log page fetch-outcome classification
+ * ===================================================================== */
+
+U8 nvme_status_sc(int status)
+{
+    return (U8)((U32)status & 0xFFU); /* bits [7:0] */
+}
+
+U8 nvme_status_sct(int status)
+{
+    return (U8)(((U32)status >> 8U) & 0x07U); /* bits [10:8] */
+}
+
+/* Log pages whose absence does not block the health verdict: the
+ * Supported Log Pages list itself, the Persistent Event Log, and
+ * the OCP SMART Extended page. SMART/Health (02h) is deliberately
+ * not optional - without it there is no verdict. */
+static bool log_page_is_optional(U8 lid)
+{
+    return lid == NVME_LID_SUPPORTED_LOG_PAGES ||
+           lid == NVME_LID_PERSISTENT_EVENT_LOG ||
+           lid == NVME_LID_OCP_SMART_EXT;
+}
+
+enum log_page_fetch_outcome classify_log_page_fetch(U8 lid, int status)
+{
+    if (status == 0)
+    {
+        return LOG_PAGE_FETCH_OK;
+    }
+    if (status < 0)
+    {
+        /* ioctl/transport failure (errno, timeout, invalid args):
+         * the device never answered, so this is never a skip. */
+        return LOG_PAGE_FETCH_EXEC_ERROR;
+    }
+    /* Compare the SC field only (with SCT Generic, the only SCT
+     * under which SC=02h means Invalid Field in Command): the
+     * whole status may carry extra bits such as DNR (e.g. 0x4002)
+     * and must not be compared as a unit. */
+    if (log_page_is_optional(lid) &&
+        nvme_status_sct(status) == NVME_SCT_GENERIC &&
+        nvme_status_sc(status) == NVME_SC_INVALID_FIELD)
+    {
+        return LOG_PAGE_FETCH_SKIPPED_UNSUPPORTED;
+    }
+    return LOG_PAGE_FETCH_EXEC_ERROR;
+}
+
+/* =====================================================================
  * SMART / Health Information (LID 02h)
  * ===================================================================== */
 
@@ -191,9 +241,28 @@ int assess_smart_health(const struct smart_health *smart,
     {
         out->fail_reasons |= HEALTH_REASON_CRITICAL_WARNING;
     }
-    if (smart->available_spare_pct < smart->available_spare_threshold)
+    /* Spare 0% with threshold 0% means the device did not report
+     * the spare fields (observed on emulators and some real
+     * devices): 0 <= 0 + margin would otherwise always WARN and
+     * carries no information. Skip both spare rules in that case
+     * only - a 0% spare against a non-zero threshold still FAILs
+     * below, and Critical Warning bit 0 FAILs above regardless. */
     {
-        out->fail_reasons |= HEALTH_REASON_SPARE_BELOW_THRESH;
+        bool spare_reported = !(smart->available_spare_pct == 0U &&
+                                smart->available_spare_threshold == 0U);
+
+        if (spare_reported &&
+            smart->available_spare_pct < smart->available_spare_threshold)
+        {
+            out->fail_reasons |= HEALTH_REASON_SPARE_BELOW_THRESH;
+        }
+        if (spare_reported &&
+            smart->available_spare_pct >= smart->available_spare_threshold &&
+            (U32)smart->available_spare_pct <=
+                (U32)smart->available_spare_threshold + HEALTH_SPARE_NEAR_MARGIN)
+        {
+            out->warn_reasons |= HEALTH_REASON_SPARE_NEAR_THRESH;
+        }
     }
     if (smart->composite_temp_kelvin != 0U &&
         smart->composite_temp_celsius > HEALTH_TEMP_FAIL_CELSIUS)
@@ -201,13 +270,8 @@ int assess_smart_health(const struct smart_health *smart,
         out->fail_reasons |= HEALTH_REASON_TEMP_CRITICAL;
     }
 
-    /* WARN rules. */
-    if (smart->available_spare_pct >= smart->available_spare_threshold &&
-        (U32)smart->available_spare_pct <=
-            (U32)smart->available_spare_threshold + HEALTH_SPARE_NEAR_MARGIN)
-    {
-        out->warn_reasons |= HEALTH_REASON_SPARE_NEAR_THRESH;
-    }
+    /* WARN rules. (The spare-near-threshold WARN is evaluated with
+     * the spare FAIL rule above so both share the 0/0 skip.) */
     if (smart->percentage_used >= HEALTH_PCT_USED_EXHAUSTED)
     {
         out->warn_reasons |= HEALTH_REASON_PCT_USED_EXHAUSTED;
@@ -337,9 +401,19 @@ void print_smart_health(FILE *out, const struct smart_health *smart,
     {
         fprintf(out, "[WARN] Composite Temperature: not reported (0 K)\n");
     }
-    fprintf(out, "[INFO] Available Spare: %u%% (threshold %u%%)\n",
-            (unsigned int)smart->available_spare_pct,
-            (unsigned int)smart->available_spare_threshold);
+    if (smart->available_spare_pct == 0U &&
+        smart->available_spare_threshold == 0U)
+    {
+        /* Matches the assessment: 0/0 is "not reported", so no
+         * spare FAIL/WARN reason can follow from these bytes. */
+        fprintf(out, "[INFO] Available Spare: not reported (spare 0%%, threshold 0%%); spare checks skipped\n");
+    }
+    else
+    {
+        fprintf(out, "[INFO] Available Spare: %u%% (threshold %u%%)\n",
+                (unsigned int)smart->available_spare_pct,
+                (unsigned int)smart->available_spare_threshold);
+    }
     fprintf(out, "[INFO] Percentage Used: %u%%\n", (unsigned int)smart->percentage_used);
     if (smart->endurance_group_cw != 0U)
     {

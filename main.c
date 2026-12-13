@@ -74,13 +74,15 @@
 #define     CNS_IDENTIFY_CTRL        (0x01U)
 
 #define GET_LOG_PAGE_OPCODE   (0x02U)
-#define     LID_SUP_LOG_PAGES        (0x00U)
+/* LIDs that classify_log_page_fetch() (nvme_parse.h) also knows
+ * about alias its constants so the values have a single source. */
+#define     LID_SUP_LOG_PAGES        NVME_LID_SUPPORTED_LOG_PAGES
 #define     LID_ERROR_INFO           (0x01U)
-#define     LID_SMART_INFO           (0x02U)
+#define     LID_SMART_INFO           NVME_LID_SMART_HEALTH
 #define     LID_DEVICE_SELF_TEST     (0x06U)
 #define     LID_TLMY_HOST_INIT_LOG   (0x07U) // OCP Spec
-#define     LID_PERSISTENT_EVENT_LOG (0x0DU)
-#define     LID_SMART_INFO_EXT       (0xC0U) // OCP Spec
+#define     LID_PERSISTENT_EVENT_LOG NVME_LID_PERSISTENT_EVENT_LOG
+#define     LID_SMART_INFO_EXT       NVME_LID_OCP_SMART_EXT // OCP Spec
 #define     LID_TLMY_STRING          (0xC9U) // OCP Spec
 
 /* NSID values (NVMe Base Spec):
@@ -372,8 +374,10 @@ int send_admin_cmd(int fd, struct nvme_passthru_cmd *cmd, U8 opcode, U32 nsid, v
     }
     if (status != 0)
     {
-        U8 sc  = (U8)(status & 0xFFU);          // Bits [07:00]
-        U8 sct = (U8)((status >> 8U) & 0x07U);  // Bits [10:08]
+        /* SC/SCT field positions are defined once in nvme_parse.h
+         * (SC bits [7:0], SCT bits [10:8] of the ioctl status). */
+        U8 sc  = nvme_status_sc(status);
+        U8 sct = nvme_status_sct(status);
 
         WARN("CMD failed! opcode is 0x%02x, dw10 is 0x%08x, SCT: 0x%01x, SC: 0x%02x", cmd->opcode, cmd->cdw10, sct, sc);
     }
@@ -417,7 +421,11 @@ static int get_log_page(int fd, struct nvme_passthru_cmd *cmd, U8 lid, U32 nsid,
  * header first, then fetch the remaining TLL bytes in chunks using
  * the Log Page Offset, and summarize the events. Returns 0 when
  * the header was fetched (event truncation is reported, not fatal),
- * -1 when the header fetch itself failed. */
+ * 1 when the device does not support the PEL (SC=02h on the header
+ * fetch; an INFO line is printed and the caller must not treat
+ * this as an execution error), and -1 on any real failure
+ * (transport error, other device status, allocation or parse
+ * failure). */
 static int check_persistent_event_log(int fd, struct nvme_passthru_cmd *cmd)
 {
     U8 *log_buf;
@@ -432,13 +440,25 @@ static int check_persistent_event_log(int fd, struct nvme_passthru_cmd *cmd)
         fprintf(stderr, "[ERROR] failed to allocate PEL header buffer: %s\n", strerror(errno));
         return -1;
     }
-    if (get_log_page(fd, cmd, LID_PERSISTENT_EVENT_LOG, NONE, log_buf,
-                     PEL_HEADER_LEN, 0U) != 0)
     {
-        fprintf(stderr, "[ERROR] Get Persistent Event Log header (LID 0x%02x) failed\n",
-                LID_PERSISTENT_EVENT_LOG);
-        free(log_buf);
-        return -1;
+        int pel_status = get_log_page(fd, cmd, LID_PERSISTENT_EVENT_LOG, NONE,
+                                      log_buf, PEL_HEADER_LEN, 0U);
+
+        if (pel_status != 0)
+        {
+            if (classify_log_page_fetch(LID_PERSISTENT_EVENT_LOG, pel_status) ==
+                LOG_PAGE_FETCH_SKIPPED_UNSUPPORTED)
+            {
+                INFO("Persistent Event Log (LID 0x%02x) not supported by device (SC=0x02), skipped",
+                     LID_PERSISTENT_EVENT_LOG);
+                free(log_buf);
+                return 1;
+            }
+            fprintf(stderr, "[ERROR] Get Persistent Event Log header (LID 0x%02x) failed\n",
+                    LID_PERSISTENT_EVENT_LOG);
+            free(log_buf);
+            return -1;
+        }
     }
     if (parse_pel_header(log_buf, PEL_HEADER_LEN, &header) != 0)
     {
@@ -586,7 +606,10 @@ int main(int argc, char *argv[])
      * yields exit 1 and takes precedence; otherwise the SMART
      * health verdict decides (PASS 0, WARN 2, FAIL 3). When SMART
      * is unavailable there is no verdict, which is itself an
-     * execution error. */
+     * execution error. An optional log page (LID 00h/0Dh/C0h) that
+     * the device rejects with SC=02h is not an execution error: it
+     * is skipped with an INFO line (classify_log_page_fetch) so
+     * the verdict exit code still surfaces. */
     bool exec_error = false;
     bool have_verdict = false;
     enum health_verdict verdict = HEALTH_PASS;
@@ -683,25 +706,41 @@ int main(int argc, char *argv[])
     }
 
     /* Get Supported Log Pages (LID 00h, 1024 bytes: 256 entries of
-     * 4 bytes, bit 0 of each entry means "supported"). */
-    if (get_log_page(fd, &adm_cmd, LID_SUP_LOG_PAGES, NONE, payload, 1024U, 0U) == 0)
+     * 4 bytes, bit 0 of each entry means "supported"). This page
+     * is optional: a device that rejects it with SC=02h (observed
+     * on QEMU's NVMe model) is skipped with an INFO line and the
+     * support-gated checks below fall back to attempting SMART and
+     * PEL directly; only a real fetch failure is an execution
+     * error. */
     {
-        U16 i;
+        int sup_status = get_log_page(fd, &adm_cmd, LID_SUP_LOG_PAGES, NONE,
+                                      payload, 1024U, 0U);
 
-        supported_known = true;
-        for (i = 0U; i <= 0xFFU; i++)
+        if (sup_status == 0)
         {
-            if (((U8 *)payload)[i * 4U] & 1U)
+            U16 i;
+
+            supported_known = true;
+            for (i = 0U; i <= 0xFFU; i++)
             {
-                SET_BIT(supported_log_pages, LOG_PAGE_BITS_PER_WORD, i);
+                if (((U8 *)payload)[i * 4U] & 1U)
+                {
+                    SET_BIT(supported_log_pages, LOG_PAGE_BITS_PER_WORD, i);
+                }
             }
         }
-    }
-    else
-    {
-        fprintf(stderr, "[ERROR] Get Supported Log Pages (LID 0x%02x) failed; support checks will be skipped\n",
-                LID_SUP_LOG_PAGES);
-        exec_error = true;
+        else if (classify_log_page_fetch(LID_SUP_LOG_PAGES, sup_status) ==
+                 LOG_PAGE_FETCH_SKIPPED_UNSUPPORTED)
+        {
+            INFO("Supported Log Pages (LID 0x%02x) not supported by device (SC=0x02), skipped; support checks will be skipped",
+                 LID_SUP_LOG_PAGES);
+        }
+        else
+        {
+            fprintf(stderr, "[ERROR] Get Supported Log Pages (LID 0x%02x) failed; support checks will be skipped\n",
+                    LID_SUP_LOG_PAGES);
+            exec_error = true;
+        }
     }
 
     /* Get SMART/Health Information log page (LID 02h).
@@ -710,7 +749,10 @@ int main(int argc, char *argv[])
      * SMART data. The previous code passed num_of_ns (NN) as the
      * NSID, which is wrong: NN is a count, not an identifier, and it
      * only happened to equal NSID 1 when NN==1. Use target_nsid, the
-     * same explicit NSID as Identify Namespace above. */
+     * same explicit NSID as Identify Namespace above. SMART is
+     * required for the verdict, so any fetch failure here -
+     * including SC=02h - stays an execution error; the SC=02h skip
+     * in classify_log_page_fetch applies only to optional pages. */
     if (supported_known && !CHK_BIT(supported_log_pages, LOG_PAGE_BITS_PER_WORD, LID_SMART_INFO))
     {
         INFO("SMART/Health log page (LID 0x%02x) is not reported as supported; no health verdict is possible", LID_SMART_INFO);
@@ -752,8 +794,11 @@ int main(int argc, char *argv[])
     {
         INFO("Persistent Event Log (LID 0x%02x) is not reported as supported; skipping", LID_PERSISTENT_EVENT_LOG);
     }
-    else if (check_persistent_event_log(fd, &adm_cmd) != 0)
+    else if (check_persistent_event_log(fd, &adm_cmd) < 0)
     {
+        /* Return 1 (SC=02h, device does not support the PEL) is a
+         * skip, not an execution error; see the function's
+         * contract. Only -1 lands here. */
         exec_error = true;
     }
 
@@ -779,26 +824,40 @@ int main(int argc, char *argv[])
         /* Get OCP SMART Extended log page (LID C0h) and parse it
          * with the OCP Datacenter SSD layout. The parser reports
          * whether the page GUID matches the OCP C0h GUID; a
-         * mismatch warns that the layout may be vendor-specific. */
-        if (get_log_page(fd, &adm_cmd, LID_SMART_INFO_EXT, NONE, payload, OCP_SMART_EXT_LEN, 0U) == 0)
+         * mismatch warns that the layout may be vendor-specific.
+         * The page is optional: SC=02h (device does not implement
+         * it despite the Supported Log Pages bit) is skipped, not
+         * an execution error. */
         {
-            struct ocp_smart_ext ext;
+            int ocp_status = get_log_page(fd, &adm_cmd, LID_SMART_INFO_EXT, NONE,
+                                          payload, OCP_SMART_EXT_LEN, 0U);
 
-            if (parse_ocp_smart_ext((const U8 *)payload, OCP_SMART_EXT_LEN, &ext) == 0)
+            if (ocp_status == 0)
             {
-                print_ocp_smart_ext(stdout, &ext);
+                struct ocp_smart_ext ext;
+
+                if (parse_ocp_smart_ext((const U8 *)payload, OCP_SMART_EXT_LEN, &ext) == 0)
+                {
+                    print_ocp_smart_ext(stdout, &ext);
+                }
+                else
+                {
+                    fprintf(stderr, "[ERROR] failed to parse OCP SMART Extended log page data\n");
+                    exec_error = true;
+                }
+            }
+            else if (classify_log_page_fetch(LID_SMART_INFO_EXT, ocp_status) ==
+                     LOG_PAGE_FETCH_SKIPPED_UNSUPPORTED)
+            {
+                INFO("OCP SMART Extended log page (LID 0x%02x) not supported by device (SC=0x02), skipped",
+                     LID_SMART_INFO_EXT);
             }
             else
             {
-                fprintf(stderr, "[ERROR] failed to parse OCP SMART Extended log page data\n");
+                fprintf(stderr, "[ERROR] Get OCP SMART Extended log page (LID 0x%02x) failed\n",
+                        LID_SMART_INFO_EXT);
                 exec_error = true;
             }
-        }
-        else
-        {
-            fprintf(stderr, "[ERROR] Get OCP SMART Extended log page (LID 0x%02x) failed\n",
-                    LID_SMART_INFO_EXT);
-            exec_error = true;
         }
     }
 
