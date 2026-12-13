@@ -1,0 +1,20 @@
+# Build artifacts
+nvme_checker
+main
+*.o
+*.a
+*.so
+*.out
+*.dSYM/
+build/
+
+# QEMU / VM images (never commit disk images)
+*.img
+*.iso
+*.qcow2
+
+# Editor / OS noise
+*~
+.vscode/
+*.swp
+.DS_Store
