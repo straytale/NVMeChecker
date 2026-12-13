@@ -4,8 +4,10 @@
  * No NVMe hardware or root is needed: every test builds a 512-byte
  * (or larger, for PEL) buffer with known field values, runs the
  * parser, and asserts the decoded values and the health verdict.
- * The ioctl path in main.c is NOT covered here and remains
- * unverified without a real device or QEMU guest.
+ * The log-page fetch classification (SC=02h skip vs execution
+ * error) is covered here as a pure function; the ioctl path in
+ * main.c itself is NOT covered and remains unverified without a
+ * real device or QEMU guest.
  */
 #include "../nvme_parse.h"
 
@@ -213,6 +215,50 @@ static void test_smart_spare_near_threshold_warns(void)
 
     buf[3] = 21U; /* 11 points above: back to PASS */
     CHECK(verdict_of(buf, &a) == HEALTH_PASS);
+}
+
+static void test_smart_spare_not_reported_zero_zero(void)
+{
+    U8 buf[SMART_LOG_LEN];
+    struct health_assessment a;
+
+    /* Spare 0% with threshold 0% (observed on QEMU's NVMe model,
+     * which does not model the spare fields) means "not
+     * reported": both spare rules are skipped, so an otherwise
+     * healthy drive PASSes with no spare reason recorded. */
+    build_healthy_smart(buf);
+    buf[3] = 0U;
+    buf[4] = 0U;
+    CHECK(verdict_of(buf, &a) == HEALTH_PASS);
+    CHECK(a.fail_reasons == 0U);
+    CHECK(a.warn_reasons == 0U);
+    CHECK((a.fail_reasons & HEALTH_REASON_SPARE_BELOW_THRESH) == 0U);
+    CHECK((a.warn_reasons & HEALTH_REASON_SPARE_NEAR_THRESH) == 0U);
+    CHECK(health_verdict_exit_code(a.verdict) == 0);
+
+    /* 0/0 must not mask Critical Warning bit 0: the controller
+     * actively reporting spare-below-threshold still FAILs, via
+     * the critical-warning reason only. */
+    buf[0] = SMART_CW_SPARE_BELOW_THRESHOLD;
+    CHECK(verdict_of(buf, &a) == HEALTH_FAIL);
+    CHECK((a.fail_reasons & HEALTH_REASON_CRITICAL_WARNING) != 0U);
+    CHECK((a.fail_reasons & HEALTH_REASON_SPARE_BELOW_THRESH) == 0U);
+    CHECK((a.warn_reasons & HEALTH_REASON_SPARE_NEAR_THRESH) == 0U);
+
+    /* A genuine 0% spare against a non-zero threshold still
+     * FAILs; only the 0/0 pair is treated as not reported. */
+    build_healthy_smart(buf);
+    buf[3] = 0U;
+    buf[4] = 10U;
+    CHECK(verdict_of(buf, &a) == HEALTH_FAIL);
+    CHECK((a.fail_reasons & HEALTH_REASON_SPARE_BELOW_THRESH) != 0U);
+
+    /* 5% against a 0% threshold keeps the pre-existing WARN. */
+    buf[3] = 5U;
+    buf[4] = 0U;
+    CHECK(verdict_of(buf, &a) == HEALTH_WARN);
+    CHECK((a.warn_reasons & HEALTH_REASON_SPARE_NEAR_THRESH) != 0U);
+    CHECK(a.fail_reasons == 0U);
 }
 
 static void test_smart_percentage_used_warns(void)
@@ -538,6 +584,81 @@ static void test_ocp_ext_bad_system_invalid_and_guid_mismatch(void)
     CHECK(e.bad_user_nand_blocks_raw == 17U);
 }
 
+/* ---- log page fetch classification ----------------------------------- */
+
+/* Status values below use the Linux passthru ioctl encoding that
+ * send_admin_cmd() returns: SC in bits [7:0], SCT in bits [10:8],
+ * DNR at bit 14 (so an SC=02h completion with DNR set arrives as
+ * 0x4002, not 0x0002). -1 is the ioctl/transport failure result. */
+static void test_log_page_fetch_classification(void)
+{
+    /* Success (SC=00h) is OK for required and optional pages. */
+    CHECK(classify_log_page_fetch(NVME_LID_SUPPORTED_LOG_PAGES, 0) == LOG_PAGE_FETCH_OK);
+    CHECK(classify_log_page_fetch(NVME_LID_SMART_HEALTH, 0) == LOG_PAGE_FETCH_OK);
+    CHECK(classify_log_page_fetch(NVME_LID_PERSISTENT_EVENT_LOG, 0) == LOG_PAGE_FETCH_OK);
+    CHECK(classify_log_page_fetch(NVME_LID_OCP_SMART_EXT, 0) == LOG_PAGE_FETCH_OK);
+
+    /* SC/SCT are extracted by field, never by whole-value compare. */
+    CHECK(nvme_status_sc(0x4002) == 0x02U); /* SC=02h with DNR set */
+    CHECK(nvme_status_sct(0x4002) == 0U);
+    CHECK(nvme_status_sc(0x0102) == 0x02U);
+    CHECK(nvme_status_sct(0x0102) == 1U);
+    CHECK(nvme_status_sc(0x000B) == 0x0BU);
+    CHECK(nvme_status_sct(0x000B) == 0U);
+
+    /* SC=02h (Generic Invalid Field in Command) on an optional
+     * page: the device does not support it - skip, do not fail
+     * the run. This is the QEMU case for LID 00h and PEL. */
+    CHECK(classify_log_page_fetch(NVME_LID_SUPPORTED_LOG_PAGES, 0x02) ==
+          LOG_PAGE_FETCH_SKIPPED_UNSUPPORTED);
+    CHECK(classify_log_page_fetch(NVME_LID_PERSISTENT_EVENT_LOG, 0x02) ==
+          LOG_PAGE_FETCH_SKIPPED_UNSUPPORTED);
+    CHECK(classify_log_page_fetch(NVME_LID_OCP_SMART_EXT, 0x02) ==
+          LOG_PAGE_FETCH_SKIPPED_UNSUPPORTED);
+    /* DNR (bit 14) alongside SC=02h must not change the outcome. */
+    CHECK(classify_log_page_fetch(NVME_LID_SUPPORTED_LOG_PAGES, 0x4002) ==
+          LOG_PAGE_FETCH_SKIPPED_UNSUPPORTED);
+    CHECK(classify_log_page_fetch(NVME_LID_PERSISTENT_EVENT_LOG, 0x4002) ==
+          LOG_PAGE_FETCH_SKIPPED_UNSUPPORTED);
+
+    /* SMART/Health is required for the verdict: SC=02h there is
+     * still an execution error. */
+    CHECK(classify_log_page_fetch(NVME_LID_SMART_HEALTH, 0x02) ==
+          LOG_PAGE_FETCH_EXEC_ERROR);
+    CHECK(classify_log_page_fetch(NVME_LID_SMART_HEALTH, 0x4002) ==
+          LOG_PAGE_FETCH_EXEC_ERROR);
+
+    /* Transport failure (ioctl returned -1): the device never
+     * answered, so this is never a skip. */
+    CHECK(classify_log_page_fetch(NVME_LID_SUPPORTED_LOG_PAGES, -1) ==
+          LOG_PAGE_FETCH_EXEC_ERROR);
+    CHECK(classify_log_page_fetch(NVME_LID_PERSISTENT_EVENT_LOG, -1) ==
+          LOG_PAGE_FETCH_EXEC_ERROR);
+    CHECK(classify_log_page_fetch(NVME_LID_OCP_SMART_EXT, -1) ==
+          LOG_PAGE_FETCH_EXEC_ERROR);
+    CHECK(classify_log_page_fetch(NVME_LID_SMART_HEALTH, -1) ==
+          LOG_PAGE_FETCH_EXEC_ERROR);
+
+    /* Other device statuses stay execution errors, e.g. SC=0Bh
+     * (Invalid Namespace or Format). */
+    CHECK(classify_log_page_fetch(NVME_LID_PERSISTENT_EVENT_LOG, 0x0B) ==
+          LOG_PAGE_FETCH_EXEC_ERROR);
+    CHECK(classify_log_page_fetch(NVME_LID_SUPPORTED_LOG_PAGES, 0x0B) ==
+          LOG_PAGE_FETCH_EXEC_ERROR);
+    CHECK(classify_log_page_fetch(NVME_LID_OCP_SMART_EXT, 0x0B) ==
+          LOG_PAGE_FETCH_EXEC_ERROR);
+
+    /* SC=02h under a non-Generic SCT is a different status, not
+     * Invalid Field in Command, and must not skip. */
+    CHECK(classify_log_page_fetch(NVME_LID_PERSISTENT_EVENT_LOG, 0x0102) ==
+          LOG_PAGE_FETCH_EXEC_ERROR);
+
+    /* Pages outside the optional set (e.g. Telemetry
+     * Host-Initiated, LID 07h) keep the pre-existing behaviour:
+     * SC=02h is an execution error. */
+    CHECK(classify_log_page_fetch(0x07U, 0x02) == LOG_PAGE_FETCH_EXEC_ERROR);
+}
+
 /* ---- misc ------------------------------------------------------------ */
 
 static void test_exit_code_mapping(void)
@@ -556,6 +677,7 @@ int main(void)
     test_smart_rejects_bad_args();
     test_smart_spare_below_threshold_fails();
     test_smart_spare_near_threshold_warns();
+    test_smart_spare_not_reported_zero_zero();
     test_smart_percentage_used_warns();
     test_smart_media_errors_warn();
     test_smart_critical_warning_bits_fail();
@@ -565,6 +687,7 @@ int main(void)
     test_pel_truncated_and_malformed();
     test_ocp_ext_parse();
     test_ocp_ext_bad_system_invalid_and_guid_mismatch();
+    test_log_page_fetch_classification();
     test_exit_code_mapping();
 
     printf("test_parse: %d checks, %d failed\n", checks_run, checks_failed);

@@ -12,7 +12,7 @@ NVMeChecker 是一支以 C 撰寫的 Linux NVMe 檢查工具，透過 NVMe Admin
 - **解析 Persistent Event Log（LID `0Dh`）**：先讀 header 取得 Total Log Length，再分段取得完整 log；輸出 Log Revision、事件總數（TNEV）、TLL、Generation Number 與快照時的 Power On Hours / Power Cycle Count，並統計各事件類型數量、列出事件的 type、header 長度與 payload 長度（各事件類型的 payload 內容未逐項解碼）
 - **解析 OCP SMART/Health Extended（LID `C0h`）**：依 OCP Datacenter NVMe SSD Specification §4.8.6 佈局解碼 Physical Media Units Read/Written、Bad User/System NAND Blocks（raw 與 normalized）、XOR Recovery Count、Uncorrectable Read Error Count、Soft ECC Error Count、End-to-End Correction Counts、System Data % Used、Refresh Counts、User Data Erase Counts、Thermal Throttling Status/Count、PCIe Correctable Error Count、Capacitor Health、Endurance Estimate 等欄位，並檢查 Log Page GUID 是否符合 OCP C0h 定義
 - 取得 OCP Telemetry Host-Initiated Log Page（LID `07h`）：僅確認可取得資料，內容為廠商定義的 telemetry 資料區，本工具不解碼
-- 錯誤處理：每一步失敗都會印出指出失敗步驟的錯誤訊息，並以結束碼 `1` 退出，方便腳本與 CI 判斷
+- 錯誤處理：每一步失敗都會印出指出失敗步驟的錯誤訊息，並以結束碼 `1` 退出，方便腳本與 CI 判斷；例外是可選 log page（Supported Log Pages `00h`、Persistent Event Log `0Dh`、OCP SMART Extended `C0h`）被裝置以 SC=`02h`（Invalid Field in Command）拒絕時，視為裝置不支援該頁，以 `[INFO] ... not supported by device (SC=0x02), skipped` 略過，不算執行錯誤，結束碼仍由健康判定決定。SMART（`02h`）取得失敗（含 SC=`02h`）、ioctl 本身失敗與其他狀態碼仍為執行錯誤
 - 解析邏輯獨立於 `nvme_parse.c`，以合成 buffer 做單元測試（`make test`），不需 NVMe 硬體即可驗證
 - 僅依賴 Linux `nvme_ioctl.h`，以 `make`（gcc）即可建置；附 QEMU 虛擬 NVMe 測試環境腳本（`run.sh`）
 
@@ -31,6 +31,8 @@ NVMeChecker 是一支以 C 撰寫的 Linux NVMe 檢查工具，透過 NVMe Admin
 | Composite Temperature 未回報（0 K） | WARN | 無法驗證熱狀態 |
 
 溫度門檻為經驗值而非規格值；若裝置在 Identify Controller 回報 WCTEMP/CCTEMP，以該裝置數值為準更佳，本工具目前使用固定門檻並在輸出中明示。FAIL 優先於 WARN：任一 FAIL 條件成立即判定 FAIL，同時仍列出所有 WARN 原因。
+
+Available Spare 與其門檻皆回報 0% 時，視為裝置未回報此欄位（部分裝置與模擬器會留下 0/0），上表兩條 spare 規則都略過，輸出會標示 `Available Spare: not reported`；spare 為 0% 但門檻非零時仍 FAIL，Critical Warning bit 0 亦獨立判定 FAIL，不受此略過影響。
 
 ## 前置需求
 
@@ -67,7 +69,7 @@ sudo ./nvme_checker /dev/nvme0n1 00:03.0
 | 結束碼 | 意義 |
 |---|---|
 | `0` | 健康判定 PASS，全部檢查完成 |
-| `1` | 執行錯誤：參數錯誤、開裝置失敗、命令失敗，或 SMART 不可用導致無法判定（檢查不完整） |
+| `1` | 執行錯誤：參數錯誤、開裝置失敗、命令失敗（可選 log page 回 SC=`02h` 的不支援略過除外，見上），或 SMART 不可用導致無法判定（檢查不完整） |
 | `2` | 健康判定 WARN |
 | `3` | 健康判定 FAIL |
 
@@ -158,7 +160,7 @@ sudo ./nvme_checker /dev/nvme0n1 00:03.0
 |---|---|
 | `main.c` | 主流程：Identify 結構定義、Admin Command 封裝、Log Page 取得（含 PEL 分段抓取）、資訊呈現與結束碼 |
 | `nvme_parse.h` / `nvme_parse.c` | 純解析層：SMART/Health、PEL、OCP C0h 的欄位解碼、健康判定與格式化輸出，不做 ioctl，可獨立測試 |
-| `tests/test_parse.c` | 單元測試：以合成 buffer 驗證解析值與判定結果（健康、spare 過低、Percentage Used 過高、Media Errors、Critical Warning bits、溫度異常、PEL 截斷/格式錯誤、OCP 欄位與 GUID） |
+| `tests/test_parse.c` | 單元測試：以合成 buffer 驗證解析值與判定結果（健康、spare 過低、spare 0/0 未回報、Percentage Used 過高、Media Errors、Critical Warning bits、溫度異常、PEL 截斷/格式錯誤、OCP 欄位與 GUID），以及 log page 取得結果分類（SC=`02h` 略過 vs 執行錯誤） |
 | `tests/synthetic_demo.c` | 合成資料示範程式，輸出即本文件「輸出範例」（`make demo`） |
 | `Makefile` | 建置規則（`-Wall -Wextra -std=c11 -O2`），含 `test` 與 `demo` 目標 |
 | `run.sh` | QEMU + Alpine 虛擬 NVMe 測試環境啟動腳本，含環境準備註解 |
@@ -195,7 +197,7 @@ sudo ./nvme_checker /dev/nvme0n1 00:03.0
 make test
 ```
 
-以合成 buffer 驗證 SMART 解析與健康判定（健康 PASS、spare 低於門檻 FAIL、spare 接近門檻 WARN、Percentage Used 90/100/255、Media Errors > 0、Critical Warning 逐 bit、溫度 70/75/85/90°C 與未回報、FAIL 優先於 WARN）、PEL header 與事件走訪（含截斷與格式錯誤）、OCP C0h 欄位解碼（含 Bad System 全 `FFh` 與 GUID 不符），以及結束碼對照。全部通過時輸出 `ALL TESTS PASSED`。
+以合成 buffer 驗證 SMART 解析與健康判定（健康 PASS、spare 低於門檻 FAIL、spare 接近門檻 WARN、spare 0/0 視為未回報而 PASS 且不掩蓋 Critical Warning bit 0、Percentage Used 90/100/255、Media Errors > 0、Critical Warning 逐 bit、溫度 70/75/85/90°C 與未回報、FAIL 優先於 WARN）、PEL header 與事件走訪（含截斷與格式錯誤）、OCP C0h 欄位解碼（含 Bad System 全 `FFh` 與 GUID 不符）、log page 取得結果分類（可選頁 SC=`02h` 略過、SMART SC=`02h` 與 ioctl 失敗與 SC=`0Bh` 為執行錯誤、DNR 高位元不影響 SC 欄位判斷），以及結束碼對照。全部通過時輸出 `ALL TESTS PASSED`。
 
 合成資料示範（README 輸出範例的來源）：
 

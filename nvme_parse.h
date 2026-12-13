@@ -47,6 +47,52 @@ unsigned __int128 le128_from_bytes(const U8 *p);
 void format_u128(unsigned __int128 value, char *buf, size_t buf_len);
 
 /* =====================================================================
+ * Log page IDs and fetch-outcome classification
+ * ===================================================================== */
+
+#define NVME_LID_SUPPORTED_LOG_PAGES  (0x00U)
+#define NVME_LID_SMART_HEALTH         (0x02U)
+#define NVME_LID_PERSISTENT_EVENT_LOG (0x0DU)
+#define NVME_LID_OCP_SMART_EXT        (0xC0U)
+
+/* NVMe completion status as returned to userspace by the Linux
+ * NVME_IOCTL_ADMIN_CMD passthru ioctl: the kernel strips the phase
+ * bit, so the Status Code (SC) occupies bits [7:0] and the Status
+ * Code Type (SCT) bits [10:8]. Higher bits may also be set (e.g.
+ * Do Not Retry at bit 14), so SC must always be extracted by field,
+ * never by comparing the whole status value. These helpers are
+ * valid for status >= 0; a negative ioctl result is a transport
+ * failure, not a device status. */
+#define NVME_SCT_GENERIC      (0U)
+#define NVME_SC_INVALID_FIELD (0x02U) /* Generic: Invalid Field in Command */
+
+U8 nvme_status_sc(int status);
+U8 nvme_status_sct(int status);
+
+/* How a log-page fetch result affects the run. */
+enum log_page_fetch_outcome
+{
+    LOG_PAGE_FETCH_OK = 0,              /* fetch succeeded */
+    LOG_PAGE_FETCH_SKIPPED_UNSUPPORTED, /* optional page, device answered SC=02h: skip, not an error */
+    LOG_PAGE_FETCH_EXEC_ERROR           /* fetch really failed: execution error (exit 1) */
+};
+
+/* Classify a log-page fetch result. status follows the
+ * send_admin_cmd() convention in main.c: 0 = success, -1 =
+ * ioctl/transport failure, >0 = device completion status (field
+ * layout above).
+ *
+ * SC=02h (Invalid Field in Command, SCT Generic) means the device
+ * does not implement the request as issued. For the optional log
+ * pages this tool reads (Supported Log Pages 00h, Persistent Event
+ * Log 0Dh, OCP SMART Extended C0h) that is treated as "not
+ * supported, skipped", so the SMART health verdict still decides
+ * the exit code. Every other failure - transport errors, timeouts,
+ * any other SC or SCT, and any failure of the required SMART page
+ * (02h) - is an execution error. */
+enum log_page_fetch_outcome classify_log_page_fetch(U8 lid, int status);
+
+/* =====================================================================
  * SMART / Health Information log page (LID 02h), 512 bytes
  * ===================================================================== */
 
@@ -154,7 +200,12 @@ enum health_verdict
  *    reliability degradation is separately signalled by critical
  *    warning bit 2, which is FAIL.
  *  - Spare within SPARE_NEAR_MARGIN points above the vendor
- *    threshold is an early WARN before the FAIL line is crossed. */
+ *    threshold is an early WARN before the FAIL line is crossed.
+ *  - Available Spare 0% with threshold 0% is treated as "not
+ *    reported" (some devices and emulators leave both bytes zero)
+ *    and both spare rules are skipped. A genuine 0% spare with a
+ *    non-zero threshold still FAILs, and Critical Warning bit 0
+ *    still FAILs independently of the spare bytes. */
 #define HEALTH_TEMP_WARN_CELSIUS   70
 #define HEALTH_TEMP_FAIL_CELSIUS   85
 #define HEALTH_PCT_USED_WARN       90U
