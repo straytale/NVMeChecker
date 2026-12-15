@@ -395,6 +395,19 @@ static size_t build_pel_event(U8 *buf, size_t off, U8 type, U16 payload_len)
     return 24U + payload_len;
 }
 
+static void test_pel_buffer_size(void)
+{
+    /* The fetch buffer must cover the dword-rounded final chunk:
+     * an exact-size allocation overflows when TLL % 4 != 0. */
+    CHECK(pel_buffer_size(0U) == 0U);
+    CHECK(pel_buffer_size(512U) == 512U);
+    CHECK(pel_buffer_size(513U) == 516U);
+    CHECK(pel_buffer_size(514U) == 516U);
+    CHECK(pel_buffer_size(515U) == 516U);
+    CHECK(pel_buffer_size(516U) == 516U);
+    CHECK(pel_buffer_size(4097U) == 4100U);
+}
+
 static void test_pel_header_and_events(void)
 {
     U8 buf[PEL_TEST_BUF_LEN];
@@ -683,6 +696,7 @@ int main(void)
     test_smart_critical_warning_bits_fail();
     test_smart_temperature_rules();
     test_smart_fail_dominates_warn();
+    test_pel_buffer_size();
     test_pel_header_and_events();
     test_pel_truncated_and_malformed();
     test_ocp_ext_parse();

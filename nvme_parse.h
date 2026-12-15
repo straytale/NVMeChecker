@@ -307,6 +307,15 @@ struct pel_summary
     U32 listed_count;
 };
 
+/* Buffer size needed to fetch a PEL of total_log_length bytes.
+ * Log page transfers are dword-granular, so the final chunk is
+ * rounded up to a 4-byte multiple; the allocation must cover that
+ * rounded length or the last transfer writes past the buffer. */
+static inline size_t pel_buffer_size(U64 total_log_length)
+{
+    return (size_t)((total_log_length + 3U) & ~(U64)3U);
+}
+
 /* Parse the 512-byte PEL header. Returns 0 on success, -1 on NULL
  * args or len < PEL_HEADER_LEN. */
 int parse_pel_header(const U8 *buf, size_t len, struct pel_header *out);
