@@ -470,7 +470,11 @@ static int check_persistent_event_log(int fd, struct nvme_passthru_cmd *cmd)
     if (header.total_log_length > PEL_HEADER_LEN &&
         header.total_log_length <= PEL_MAX_LOG_BYTES)
     {
-        U8 *full = realloc(log_buf, (size_t)header.total_log_length);
+        /* Allocate the dword-rounded length: the final chunk is
+         * rounded up to a 4-byte multiple before transfer, so an
+         * exact-size allocation would be written past its end when
+         * total_log_length is not a multiple of 4. */
+        U8 *full = realloc(log_buf, pel_buffer_size(header.total_log_length));
 
         if (full == NULL)
         {
