@@ -3,6 +3,9 @@ nvme_checker
 main
 tests/test_parse
 tests/synthetic_demo
+tests/fuzz_parse
+tests/test_parse_asan
+tests/fuzz_parse_asan
 *.o
 *.a
 *.so

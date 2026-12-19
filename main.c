@@ -1,5 +1,22 @@
+/*
+ * NVMeChecker - Linux NVMe health checker.
+ *
+ * Reads Identify data and log pages through the NVMe Admin
+ * Command Passthru ioctl, parses them with the pure parsers in
+ * nvme_parse.c, and reports a PASS/WARN/FAIL health verdict whose
+ * severity is reflected in the process exit code.
+ *
+ * The tool is read-only by default: it issues only Identify and
+ * Get Log Page commands. The single state-changing operation it
+ * can perform is starting/aborting a Device Self-test, and only
+ * behind a double confirmation (see --self-test in the usage
+ * text and README "Safety"). Sanitize, Format NVM and firmware
+ * operations are deliberately not implemented.
+ */
+#define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
@@ -8,344 +25,145 @@
 #include <inttypes.h>
 #include <string.h>
 #include <errno.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <signal.h>
+#include <time.h>
 #include <linux/nvme_ioctl.h>
 
 #include "nvme_parse.h"
 
-/* Fixed-width aliases (U8/U16/U32/U64), the little-endian field
- * helpers and the log-page parsers live in nvme_parse.h/.c so the
- * parsing logic can be unit-tested without hardware. U64 is
- * uint64_t (not unsigned long long) so that PRIu64 format
- * specifiers match the argument type on every platform. */
-
-/* DEBUG_MODE can be overridden at build time, e.g. -DDEBUG_MODE=0.
- * INFO/WARN are user-facing output and stay enabled regardless of
- * DEBUG_MODE; DEBUG_MODE only gates the optional DBG macro. */
-#ifndef DEBUG_MODE
-#define DEBUG_MODE  (1U)
-#endif
-
-#define TRUE  (1U)
-#define FALSE (0U)
-#define NONE  (0U)
-#define DW_IN_BYTES     (4U)
-#define SECTOR_IN_BYTES (512U)
-#define LC_IN_BYTES     (4096U)
-
-/* Bit helpers for bitmaps stored as an array of 32-bit words.
- * bits_per_elem is the number of bits in one array element (32 for U32),
- * NOT the byte size of the whole array. All macro arguments are
- * parenthesised to avoid precedence and multiple-evaluation surprises. */
-#define LOG_PAGE_BITS_PER_WORD (32U)
-#define GET_BIT(X, bits_per_elem, bit_num) \
-    ((((X)[(bit_num) / (bits_per_elem)]) >> ((bit_num) % (bits_per_elem))) & 1U)
-#define SET_BIT(X, bits_per_elem, bit_num) \
-    (((X)[(bit_num) / (bits_per_elem)]) |= (1U << ((bit_num) % (bits_per_elem))))
-#define CHK_BIT(X, bits_per_elem, bit_num) \
-    ((((X)[(bit_num) / (bits_per_elem)]) & (1U << ((bit_num) % (bits_per_elem)))) != 0U)
-
-/* NOTE: the previous ASSERT macro ended in while (1); and hung the
- * program on every error path. It has been removed. Error paths now
- * print a message that names the failing step (with errno where
- * applicable) and return/exit with a non-zero status. */
-
-#define INFO(fmt, ...) \
-    do { \
-        fprintf(stdout, "[INFO] " fmt "\n", ##__VA_ARGS__); \
-    } while (0)
-
-#define WARN(fmt, ...) \
-    do { \
-        fprintf(stderr, "[WARN] " fmt "\n", ##__VA_ARGS__); \
-    } while (0)
-
-#if DEBUG_MODE
-#define DBG(fmt, ...) \
-    do { \
-        fprintf(stdout, "[DEBUG] " fmt "\n", ##__VA_ARGS__); \
-    } while (0)
-#else
-#define DBG(fmt, ...)
-#endif
-
-// NVMe Spec 2.1
-#define IDENTIFY_OPCODE       (0x06U)
-#define     CNS_IDENTIFY_NS          (0x00U)
-#define     CNS_IDENTIFY_CTRL        (0x01U)
-
-#define GET_LOG_PAGE_OPCODE   (0x02U)
-/* LIDs that classify_log_page_fetch() (nvme_parse.h) also knows
- * about alias its constants so the values have a single source. */
-#define     LID_SUP_LOG_PAGES        NVME_LID_SUPPORTED_LOG_PAGES
-#define     LID_ERROR_INFO           (0x01U)
-#define     LID_SMART_INFO           NVME_LID_SMART_HEALTH
-#define     LID_DEVICE_SELF_TEST     (0x06U)
-#define     LID_TLMY_HOST_INIT_LOG   (0x07U) // OCP Spec
-#define     LID_PERSISTENT_EVENT_LOG NVME_LID_PERSISTENT_EVENT_LOG
-#define     LID_SMART_INFO_EXT       NVME_LID_OCP_SMART_EXT // OCP Spec
-#define     LID_TLMY_STRING          (0xC9U) // OCP Spec
-
-/* NSID values (NVMe Base Spec):
- * - A specific NSID (1..NN) addresses one namespace.
- * - NSID_BROADCAST (FFFFFFFFh) addresses the controller / all
- *   namespaces. For the SMART/Health Information log page (LID 02h),
- *   a specific NSID requests namespace-level SMART data, while
- *   NSID_BROADCAST requests controller-level SMART data. The two are
- *   not interchangeable, and NN (the namespace count) is never a
- *   valid NSID by itself. */
+#define NVME_CHECKER_VERSION "2.0.0"
+#define DW_IN_BYTES (4U)
+#define LC_IN_BYTES (4096U)
 #define NSID_BROADCAST (0xFFFFFFFFU)
-#define DEFAULT_NSID   (1U)
+#define DEFAULT_NSID (1U)
 
-struct analysis_info
+#define IDENTIFY_OPCODE (0x06U)
+#define CNS_IDENTIFY_NS (0x00U)
+#define CNS_IDENTIFY_CTRL (0x01U)
+#define CNS_ACTIVE_NS_LIST (0x02U)
+#define CNS_NS_DESCRIPTOR (0x03U)
+#define CNS_ALLOCATED_NS_LIST (0x10U)
+#define CNS_UUID_LIST (0x17U)
+
+#define GET_LOG_PAGE_OPCODE (0x02U)
+#define DEVICE_SELF_TEST_OPCODE (0x14U)
+
+/* ------------------------------------------------------------------ */
+/* Options and logging                                                 */
+/* ------------------------------------------------------------------ */
+
+struct options
 {
-    /* identify controller data */
-    U8  vid[2U];       // PCI Vendor ID
-    U8  ssvid[2U];     // PCI Subsystem Vendor ID
-    U8  sn[20U];       // Serial Number
-    U8  mn[40U];       // Model Number
-    U8  fr[8U];        // Firmware Revision
-    U8  tnvmcap[16U];  // Total NVM Capacity (128-bit, bytes)
-    U8  unvmcap[16U];  // Unallocated NVM Capacity (128-bit, bytes)
-    U32 nn;            // Number of Namespaces (NN)
-
-    /* identify namespace data */
-    U8  nsze[8U];      // Namespace Size (Total LBA Capacity)
-    U8  ncap[8U];      // Namespace Capacity (Maximum Allocatable LBA)
-    U8  nuse[8U];      // Namespace Utilization (Current Allocated LBA)
-    U8  nvmcap[16U];   // NVM Capacity (Total bytes allocated to NS, 128-bit)
-
-    /* bookkeeping for the checks above */
-    U32  nsid;             // Namespace ID that was checked
-    U64  lba_size_bytes;   // LBA size derived from FLBAS/LBAF, 0 if unknown
-    bool ctrl_valid;       // Identify Controller succeeded
-    bool ns_valid;         // Identify Namespace succeeded
+    const char *device;
+    const char *bdf;
+    bool json;
+    bool quiet;
+    bool verbose;
+    bool all_devices;
+    bool all_namespaces;
+    bool strict_exit_codes;
+    bool extra_logs; /* fetch the extended log set when supported */
+    U32 nsid;
+    bool nsid_set;
+    const char *history_path;
+    enum history_format history_format;
+    long watch_seconds; /* 0 = watch disabled */
+    long watch_count;   /* 0 = until interrupted */
+    int self_test_code; /* -1 = none, else STC: 1 short, 2 extended, 15 abort */
+    bool destructive_ack;
 };
 
-struct identify_ctrl_data
+static struct options g_opt;
+
+static void info_log(const char *fmt, ...)
 {
-    U8  vid[2U];       // [01:00] PCI Vendor ID
-    U8  ssvid[2U];     // [03:02] PCI Subsystem Vendor ID
-    U8  sn[20U];       // [23:04] Serial Number
-    U8  mn[40U];       // [63:24] Model Number
-    U8  fr[8U];        // [71:64] Firmware Revision
-    U8  rab;           // [72:72] Recommended Arbitration Burst
-    U8  ieee[3U];      // [75:73] IEEE OUI Identifier
-    U8  cmic;          // [76:76] Controller Multi-Path I/O Capabilities
-    U8  mdts;          // [77:77] Maximum Data Transfer Size
-    U8  cntlid[2U];    // [79:78] Controller ID
-    U8  ver[4U];       // [83:80] Version
-    U8  rtd3r[4U];     // [87:84] RTD3 Resume Latency
-    U8  rtd3e[4U];     // [91:88] RTD3 Entry Latency
-    U8  oaes[4U];      // [95:92] Optional Asynchronous Events Supported
-    U8  ctratt[4U];    // [99:96] Controller Attributes
-    U8  rrls[2U];      // [101:100] Read Recovery Levels Supported
-    U8  bpcap;         // [102:102] Boot Partition Capabilities
-    U8  rsv103;        // [103:103] Reserved
-    U8  nssl[4U];      // [107:104] NVM Subsystem Shutdown Latency
-    U8  rsv108[2U];    // [109:108] Reserved
-    U8  plsi[4U];      // [113:110] Power Loss State Indicator
-    U8  rsv114[10U];   // [123:114] Reserved
-    U8  fguid[16U];    // [139:124] FRU Globally Unique Identifier
-    U8  crdt1[2U];     // [141:140] Controller Recovery Timeout 1
-    U8  crdt2[2U];     // [143:142] Controller Recovery Timeout 2
-    U8  crdt3[2U];     // [145:144] Controller Recovery Timeout 3
-    U8  rsv146[106U];  // [251:146] Reserved
-    U8  nvmsr[2U];     // [253:252] NVM Subsystem Report
-    U8  vwc;           // [254:254] Volatile Write Cache
-    U8  rsv255;        // [255:255] Reserved
-    U8  oacs[2U];      // [257:256] Optional Admin Command Support
-    U8  acl;           // [258:258] Abort Command Limit
-    U8  aerl;          // [259:259] Asynchronous Event Request Limit
-    U8  frmw;          // [260:260] Firmware Updates
-    U8  lpa;           // [261:261] Log Page Attributes
-    U8  elpe;          // [262:262] Error Log Page Entries
-    U8  npss;          // [263:263] Number of Power States Support
-    U8  avscc;         // [264:264] Admin Vendor Specific Command Configuration
-    U8  apsta;         // [265:265] Autonomous Power State Transition Attributes
-    U8  wctemp[2U];    // [267:266] Warning Composite Temperature Threshold
-    U8  cctemp[2U];    // [269:268] Critical Composite Temperature Threshold
-    U8  mtfa[2U];      // [271:270] Maximum Time for Firmware Activation
-    U8  hmpre[4U];     // [275:272] Host Memory Buffer Preferred Size
-    U8  hmmin[4U];     // [279:276] Host Memory Buffer Minimum Size
-    U8  tnvmcap[16U];  // [295:280] Total NVM Capacity
-    U8  unvmcap[16U];  // [311:296] Unallocated NVM Capacity
-    U8  rpmbs[4U];     // [315:312] Replay Protected Memory Block Support
-    U8  edstt[2U];     // [317:316] Extended Device Self-test Time
-    U8  dsto;          // [318:318] Device Self-test Options
-    U8  fwug;          // [319:319] Firmware Update Granularity
-    U8  kas[2U];       // [321:320] Keep Alive Support
-    U8  hctma[2U];     // [323:322] Host Controlled Thermal Management Attributes
-    U8  mntmt[2U];     // [325:324] Minimum Thermal Management Temperature
-    U8  mxtmt[2U];     // [327:326] Maximum Thermal Management Temperature
-    U8  sanicap[4U];   // [331:328] Sanitize Capabilities
-    U8  hmmyds[4U];    // [335:332] Host Memory Buffer Minimum Descriptor Entry Size
-    U8  nsetidmax[2U]; // [337:336] NVM Set Identifier Maximum
-    U8  endgidmax[2U]; // [339:338] Endurance Group Identifier Maximum
-    U8  anatt;         // [340:340] ANA Attributes
-    U8  anacap;        // [341:341] ANA Capabilities
-    U8  anagrpmax[4U]; // [345:342] ANA Group Identifier Maximum
-    U8  nanagrpid[4U]; // [349:346] Number of ANA Group Identifiers
-    U8  pels[4U];      // [353:350] Persistent Event Log Size
-    U8  domainid[2U];  // [355:354] Domain Identifier
-    U8  rsv356[10U];   // [365:356] Reserved
-    U8  megcap[16U];   // [381:366] Max Endurance Group Capacity
-    U8  rsv382[130U];  // [511:382] Reserved
-    U8  sqes;          // [512:512] Submission Queue Entry Size
-    U8  cqes;          // [513:513] Completion Queue Entry Size
-    U8  maxcmd[2U];    // [515:514] Maximum Outstanding Commands
-    U8  nn[4U];        // [519:516] Number of Namespaces
-    U8  oncs[2U];      // [521:520] Optional NVM Command Support
-    U8  fuses[2U];     // [523:522] Fused Operation Support
-    U8  fna;           // [524:524] Format NVM Attributes
-    U8  vwc_attr;      // [525:525] Volatile Write Cache Attributes
-    U8  awun[2U];      // [527:526] Atomic Write Unit Normal
-    U8  awupf[2U];     // [529:528] Atomic Write Unit Power Fail
-    U8  icsvs;         // [530:530] NVM Vendor Specific Command Configuration
-    U8  nwpc;          // [531:531] Namespace Write Protection Capabilities
-    U8  acwu[2U];      // [533:532] Atomic Compare & Write Unit
-    U8  ocfs[2U];      // [535:534] Copy Format Support
-    U8  sgls[4U];      // [539:536] SGL Support
-    U8  mnan[4U];      // [543:540] Maximum Number of Allowed Namespaces
-    U8  subnqn[256U];  // [799:544] NVM Subsystem NVMe Qualified Name (NQN)
-    U8  rsv800[224U];  // [1023:800] Reserved
-    U8  rsv1024[768U]; // [1791:1024] Reserved for I/O Command Set Attributes
-    U8  ioccsz[4U];    // [1795:1792] I/O Queue Command Capsule Supported Size
-    U8  iorcsz[4U];    // [1799:1796] I/O Queue Response Capsule Supported Size
-    U8  icdoff[2U];    // [1801:1800] In-Capsule Data Offset
-    U8  fcatt;         // [1802:1802] Controller Attributes for Fabrics
-    U8  msdbd;         // [1803:1803] Maximum SGL Data Block Descriptors
-    U8  ofcs[2U];      // [1805:1804] Optional Fabric Commands Support
-    U8  rsv1806[242U]; // [2047:1806] Reserved for Fabrics
-    U8  psd[32U][32U]; // [3071:2048] Power State Descriptors (32 * 32 Bytes)
-    U8  vs[1024U];     // [4095:3072] Vendor Specific Data
-};
+    va_list ap;
 
-struct identify_ns_data
-{
-    U8  nsze[8U];      // [07:00] Namespace Size (Total LBA Capacity)
-    U8  ncap[8U];      // [15:08] Namespace Capacity (Maximum Allocatable LBA)
-    U8  nuse[8U];      // [23:16] Namespace Utilization (Current Allocated LBA)
-    U8  nsfeat;        // [24:24] Namespace Features
-    U8  nlbaf;         // [25:25] Number of LBA Formats
-    U8  flbas;         // [26:26] Formatted LBA Size
-    U8  mc;            // [27:27] Metadata Capabilities
-    U8  dpc;           // [28:28] End-to-end Data Protection Capabilities
-    U8  dps;           // [29:29] End-to-end Data Protection Type Settings
-    U8  nmic;          // [30:30] Namespace Multi-path I/O and Namespace Sharing Capabilities
-    U8  rescap;        // [31:31] Reservation Capabilities
-    U8  fpi;           // [32:32] Format Progress Indicator
-    U8  dlfeat;        // [33:33] Deallocate Logical Block Features
-    U8  nawun[2U];     // [35:34] Namespace Atomic Write Unit Normal
-    U8  nawupf[2U];    // [37:36] Namespace Atomic Write Unit Power Fail
-    U8  nacwu[2U];     // [39:38] Namespace Atomic Compare & Write Unit
-    U8  nabsn[2U];     // [41:40] Namespace Atomic Boundary Size Normal
-    U8  nabo[2U];      // [43:42] Namespace Atomic Boundary Offset
-    U8  nabspf[2U];    // [45:44] Namespace Atomic Boundary Size Power Fail
-    U8  noiob[2U];     // [47:46] Namespace Optimal I/O Boundary
-    U8  nvmcap[16U];   // [63:48] NVM Capacity (Total bytes allocated to NS)
-    U8  npwg[2U];      // [65:64] Namespace Preferred Write Granularity
-    U8  npwa[2U];      // [67:66] Namespace Preferred Write Alignment
-    U8  npdg[2U];      // [69:68] Namespace Preferred Deallocate Granularity
-    U8  npda[2U];      // [71:70] Namespace Preferred Deallocate Alignment
-    U8  nows[2U];      // [73:72] Namespace Optimal Write Size
-    U8  mssrl[2U];     // [75:74] Maximum Single Source Range Length (Copy)
-    U8  mcl[4U];       // [79:76] Maximum Copy Length
-    U8  msrc[1U];      // [80:80] Maximum Source Range Count (Copy)
-    U8  rsv81[11U];    // [91:81] Reserved
-    U8  anagrpid[4U];  // [95:92] ANA Group Identifier
-    U8  rsv96[3U];     // [98:96] Reserved
-    U8  nsattr;        // [99:99] Namespace Attributes
-    U8  nsetid[2U];    // [101:100] NVM Set Identifier
-    U8  endgid[2U];    // [103:102] Endurance Group Identifier
-    U8  nguid[16U];    // [119:104] Namespace Globally Unique Identifier
-    U8  eui64[8U];     // [127:120] IEEE Extended Unique Identifier (64-bit)
-    U8  lbaf[16U][4U]; // [191:128] LBA Format 0 ~ 15 Support
-    U8  rsv192[192U];  // [383:192] Reserved for Extended LBA Formats / Future Specs
-    U8  vs[3712U];     // [4095:0384] Vendor Specific Data
-};
-
-_Static_assert(sizeof(struct identify_ctrl_data) == 4096U,
-               "identify_ctrl_data must be exactly 4096 bytes");
-_Static_assert(sizeof(struct identify_ns_data) == 4096U,
-               "identify_ns_data must be exactly 4096 bytes");
-
-/* ---- capacity printing helpers --------------------------------------- */
-
-/* The 128-bit capacity fields (TNVMCAP/UNVMCAP/NVMCAP) are parsed
- * with le128_from_bytes() from nvme_parse.c, without truncating
- * them to 64 bits. */
-static void print_u128_value(const char *label, unsigned __int128 value)
-{
-    char dec[64];
-    char gib_whole[64];
-    unsigned __int128 gib_frac;
-
-    format_u128(value, dec, sizeof(dec));
-    format_u128(value >> 30U, gib_whole, sizeof(gib_whole));
-    gib_frac = ((value & ((((unsigned __int128)1U) << 30U) - 1U)) * 100U) >> 30U;
-    INFO("%s: %s bytes (~%s.%02u GiB)", label, dec, gib_whole,
-         (unsigned int)gib_frac);
+    if (g_opt.json || g_opt.quiet)
+    {
+        return;
+    }
+    fputs("[INFO] ", stdout);
+    va_start(ap, fmt);
+    vfprintf(stdout, fmt, ap);
+    va_end(ap);
+    fputc('\n', stdout);
 }
 
-static void print_u128_field(const char *label, const U8 bytes[16U])
+static void warn_log(const char *fmt, ...)
 {
-    print_u128_value(label, le128_from_bytes(bytes));
-    INFO("%s (raw): 0x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x",
-         label,
-         bytes[15U], bytes[14U], bytes[13U], bytes[12U],
-         bytes[11U], bytes[10U], bytes[9U], bytes[8U],
-         bytes[7U], bytes[6U], bytes[5U], bytes[4U],
-         bytes[3U], bytes[2U], bytes[1U], bytes[0U]);
+    va_list ap;
+
+    fputs("[WARN] ", stderr);
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
 }
 
-/* Length of a space-padded ASCII field with trailing spaces/NULs removed. */
-static int trimmed_len(const U8 *s, size_t len)
+static void error_log(const char *fmt, ...)
 {
-    while (len > 0U && (s[len - 1U] == ' ' || s[len - 1U] == '\0'))
-    {
-        len--;
-    }
-    return (int)len;
+    va_list ap;
+
+    fputs("[ERROR] ", stderr);
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
 }
 
-/* LBA size in bytes from FLBAS (bits 3:0 select the active LBAF entry)
- * and that entry's LBADS byte (LBAF bits 23:16). Returns 0 when the
- * reported LBADS is out of a plausible range. */
-static U64 lba_size_from_ns(const struct identify_ns_data *ns)
-{
-    U8 lbaf_index;
-    U8 lbads;
+#define INFO(...) info_log(__VA_ARGS__)
+#define WARN(...) warn_log(__VA_ARGS__)
+#define ERROR(...) error_log(__VA_ARGS__)
 
-    if (ns == NULL)
+/* Exit-code mapping. Legacy (default, unchanged since 1.x):
+ * PASS 0, execution error 1, WARN 2, FAIL 3. Strict mode
+ * (--strict-exit-codes) uses severity order: OK 0, WARN 1,
+ * CRITICAL 2, error 3. */
+static int exit_code_for(bool exec_error, bool have_verdict,
+                         enum health_verdict verdict)
+{
+    if (g_opt.strict_exit_codes)
     {
-        return 0U;
+        if (exec_error || !have_verdict)
+        {
+            return 3;
+        }
+        switch (verdict)
+        {
+        case HEALTH_PASS: return 0;
+        case HEALTH_WARN: return 1;
+        case HEALTH_FAIL: return 2;
+        default:          return 3;
+        }
     }
-    lbaf_index = (U8)(ns->flbas & 0x0FU);
-    if (lbaf_index >= 16U)
+    if (exec_error || !have_verdict)
     {
-        return 0U;
+        return NVME_CHECKER_EXIT_EXEC_ERROR;
     }
-    lbads = ns->lbaf[lbaf_index][2U];
-    if (lbads < 9U || lbads > 63U)
-    {
-        return 0U;
-    }
-    return (U64)1U << lbads;
+    return health_verdict_exit_code(verdict);
 }
 
-/* ---- command plumbing ------------------------------------------------ */
+/* ------------------------------------------------------------------ */
+/* Command plumbing                                                    */
+/* ------------------------------------------------------------------ */
 
 /* Returns 0 on success, the NVMe status (non-zero) when the device
  * completed the command with an error, or -1 when the ioctl itself
- * failed or the arguments are invalid. Never loops forever. */
-int send_admin_cmd(int fd, struct nvme_passthru_cmd *cmd, U8 opcode, U32 nsid, void *payload, U32 data_len, U32 dw10, U32 dw11, U32 dw12, U32 dw13, U32 timeout_ms)
+ * failed or the arguments are invalid. */
+static int send_admin_cmd(int fd, struct nvme_passthru_cmd *cmd, U8 opcode,
+                          U32 nsid, void *payload, U32 data_len,
+                          U32 dw10, U32 dw11, U32 dw12, U32 dw13,
+                          U32 timeout_ms)
 {
     int status;
 
     if (fd < 0 || cmd == NULL || (data_len > 0U && payload == NULL))
     {
-        fprintf(stderr, "[ERROR] send_admin_cmd: invalid parameters (fd=%d, cmd=%p, payload=%p, data_len=%u)\n",
-                fd, (void *)cmd, payload, data_len);
+        ERROR("send_admin_cmd: invalid parameters (fd=%d, cmd=%p, payload=%p, data_len=%u)",
+              fd, (void *)cmd, payload, data_len);
         return -1;
     }
     memset(cmd, 0, sizeof(struct nvme_passthru_cmd));
@@ -361,37 +179,57 @@ int send_admin_cmd(int fd, struct nvme_passthru_cmd *cmd, U8 opcode, U32 nsid, v
     cmd->cdw11 = dw11;
     cmd->cdw12 = dw12;
     cmd->cdw13 = dw13;
-    cmd->timeout_ms = (timeout_ms == NONE) ? 1000U : timeout_ms;
+    cmd->timeout_ms = (timeout_ms == 0U) ? 5000U : timeout_ms;
 
     status = ioctl(fd, NVME_IOCTL_ADMIN_CMD, cmd);
     if (status < 0)
     {
         int saved_errno = errno;
 
-        fprintf(stderr, "[ERROR] ioctl(NVME_IOCTL_ADMIN_CMD) failed: opcode=0x%02x, dw10=0x%08x, nsid=0x%08x: %s\n",
-                cmd->opcode, cmd->cdw10, cmd->nsid, strerror(saved_errno));
+        if (saved_errno == EACCES || saved_errno == EPERM)
+        {
+            ERROR("ioctl(NVME_IOCTL_ADMIN_CMD) denied (opcode=0x%02x): %s. "
+                  "NVMe passthru needs root/sudo or suitable device permissions",
+                  cmd->opcode, strerror(saved_errno));
+        }
+        else if (saved_errno == ENODEV || saved_errno == ENOENT ||
+                 saved_errno == ENXIO)
+        {
+            ERROR("ioctl(NVME_IOCTL_ADMIN_CMD) failed (opcode=0x%02x): %s. "
+                  "The device may have disappeared during the run",
+                  cmd->opcode, strerror(saved_errno));
+        }
+        else
+        {
+            ERROR("ioctl(NVME_IOCTL_ADMIN_CMD) failed: opcode=0x%02x, dw10=0x%08x, nsid=0x%08x: %s",
+                  cmd->opcode, cmd->cdw10, cmd->nsid, strerror(saved_errno));
+        }
         return -1;
     }
     if (status != 0)
     {
-        /* SC/SCT field positions are defined once in nvme_parse.h
-         * (SC bits [7:0], SCT bits [10:8] of the ioctl status). */
-        U8 sc  = nvme_status_sc(status);
-        U8 sct = nvme_status_sct(status);
+        char desc[160];
 
-        WARN("CMD failed! opcode is 0x%02x, dw10 is 0x%08x, SCT: 0x%01x, SC: 0x%02x", cmd->opcode, cmd->cdw10, sct, sc);
+        if (nvme_status_describe(status, desc, sizeof(desc)) > 0)
+        {
+            WARN("CMD failed! opcode 0x%02x, dw10 0x%08x, status: %s",
+                 cmd->opcode, cmd->cdw10, desc);
+        }
+        else
+        {
+            WARN("CMD failed! opcode 0x%02x, dw10 0x%08x, SCT 0x%01x, SC 0x%02x",
+                 cmd->opcode, cmd->cdw10,
+                 (unsigned int)nvme_status_sct(status),
+                 (unsigned int)nvme_status_sc(status));
+        }
     }
-    else
+    else if (g_opt.verbose)
     {
-        INFO("CMD succeeded! opcode is 0x%02x, dw10 is 0x%08x", cmd->opcode, cmd->cdw10);
+        INFO("CMD succeeded! opcode 0x%02x, dw10 0x%08x", cmd->opcode, cmd->cdw10);
     }
     return status;
 }
 
-/* Fetch len bytes of log page lid at byte offset into buf.
- * NUMD (dw10[31:16] | dw11[15:0]) is the zero-based dword count;
- * the Log Page Offset goes in dw12 (lower) and dw13 (upper).
- * Returns 0 on success, non-zero otherwise (send_admin_cmd status). */
 static int get_log_page(int fd, struct nvme_passthru_cmd *cmd, U8 lid, U32 nsid,
                         void *buf, U32 len, U64 offset)
 {
@@ -401,31 +239,48 @@ static int get_log_page(int fd, struct nvme_passthru_cmd *cmd, U8 lid, U32 nsid,
 
     if (len == 0U || (len % DW_IN_BYTES) != 0U)
     {
-        fprintf(stderr, "[ERROR] get_log_page: length %u is not a positive multiple of 4\n", len);
+        ERROR("get_log_page: length %u is not a positive multiple of 4", len);
         return -1;
     }
     numd = len / DW_IN_BYTES - 1U;
     dw10 = ((numd & 0xFFFFU) << 16U) | (U32)lid;
     dw11 = (numd >> 16U) & 0xFFFFU;
-    return send_admin_cmd(fd, cmd, GET_LOG_PAGE_OPCODE, nsid, buf, len, dw10, dw11,
-                          (U32)(offset & 0xFFFFFFFFU), (U32)(offset >> 32U), NONE);
+    return send_admin_cmd(fd, cmd, GET_LOG_PAGE_OPCODE, nsid, buf, len,
+                          dw10, dw11, (U32)(offset & 0xFFFFFFFFU),
+                          (U32)(offset >> 32U), 0U);
 }
 
-/* Upper bound accepted for the PEL Total Log Length. Real PELs are
- * far smaller; the cap only guards against a corrupt TLL value
- * causing a huge allocation. */
-#define PEL_MAX_LOG_BYTES (16U * 1024U * 1024U)
-#define PEL_FETCH_CHUNK   4096U
+static int identify(int fd, struct nvme_passthru_cmd *cmd, U32 nsid, U8 cns,
+                    void *buf, U32 len)
+{
+    return send_admin_cmd(fd, cmd, IDENTIFY_OPCODE, nsid, buf, len,
+                          (U32)cns, 0U, 0U, 0U, 0U);
+}
 
-/* Fetch and parse the Persistent Event Log: read the 512-byte
- * header first, then fetch the remaining TLL bytes in chunks using
- * the Log Page Offset, and summarize the events. Returns 0 when
- * the header was fetched (event truncation is reported, not fatal),
- * 1 when the device does not support the PEL (SC=02h on the header
- * fetch; an INFO line is printed and the caller must not treat
- * this as an execution error), and -1 on any real failure
- * (transport error, other device status, allocation or parse
- * failure). */
+/* Optional-log-page fetch policy for the extended log set: when the
+ * device advertised support, an SC=02h answer is contradictory and
+ * counts as an execution error; when support is unknown (no
+ * Supported Log Pages page), SC=02h means "not implemented" and is
+ * skipped. Returns true when the fetch may be skipped quietly. */
+static bool optional_fetch_skippable(int status, bool support_advertised)
+{
+    if (status <= 0 || support_advertised)
+    {
+        return false;
+    }
+    return nvme_status_sct(status) == NVME_SCT_GENERIC &&
+           nvme_status_sc(status) == NVME_SC_INVALID_FIELD;
+}
+
+/* ------------------------------------------------------------------ */
+/* Persistent Event Log fetch (header + chunked body)                  */
+/* ------------------------------------------------------------------ */
+
+#define PEL_MAX_LOG_BYTES (16U * 1024U * 1024U)
+#define PEL_FETCH_CHUNK 4096U
+
+/* Returns 0 when the header was fetched, 1 when the device does
+ * not support the PEL (skipped, not an error), -1 on failure. */
 static int check_persistent_event_log(int fd, struct nvme_passthru_cmd *cmd)
 {
     U8 *log_buf;
@@ -437,32 +292,33 @@ static int check_persistent_event_log(int fd, struct nvme_passthru_cmd *cmd)
     log_buf = malloc(PEL_HEADER_LEN);
     if (log_buf == NULL)
     {
-        fprintf(stderr, "[ERROR] failed to allocate PEL header buffer: %s\n", strerror(errno));
+        ERROR("failed to allocate PEL header buffer: %s", strerror(errno));
         return -1;
     }
     {
-        int pel_status = get_log_page(fd, cmd, LID_PERSISTENT_EVENT_LOG, NONE,
-                                      log_buf, PEL_HEADER_LEN, 0U);
+        int pel_status = get_log_page(fd, cmd, NVME_LID_PERSISTENT_EVENT_LOG,
+                                      0U, log_buf, PEL_HEADER_LEN, 0U);
 
         if (pel_status != 0)
         {
-            if (classify_log_page_fetch(LID_PERSISTENT_EVENT_LOG, pel_status) ==
+            if (classify_log_page_fetch(NVME_LID_PERSISTENT_EVENT_LOG,
+                                        pel_status) ==
                 LOG_PAGE_FETCH_SKIPPED_UNSUPPORTED)
             {
                 INFO("Persistent Event Log (LID 0x%02x) not supported by device (SC=0x02), skipped",
-                     LID_PERSISTENT_EVENT_LOG);
+                     NVME_LID_PERSISTENT_EVENT_LOG);
                 free(log_buf);
                 return 1;
             }
-            fprintf(stderr, "[ERROR] Get Persistent Event Log header (LID 0x%02x) failed\n",
-                    LID_PERSISTENT_EVENT_LOG);
+            ERROR("Get Persistent Event Log header (LID 0x%02x) failed",
+                  NVME_LID_PERSISTENT_EVENT_LOG);
             free(log_buf);
             return -1;
         }
     }
     if (parse_pel_header(log_buf, PEL_HEADER_LEN, &header) != 0)
     {
-        fprintf(stderr, "[ERROR] failed to parse Persistent Event Log header\n");
+        ERROR("failed to parse Persistent Event Log header");
         free(log_buf);
         return -1;
     }
@@ -470,10 +326,6 @@ static int check_persistent_event_log(int fd, struct nvme_passthru_cmd *cmd)
     if (header.total_log_length > PEL_HEADER_LEN &&
         header.total_log_length <= PEL_MAX_LOG_BYTES)
     {
-        /* Allocate the dword-rounded length: the final chunk is
-         * rounded up to a 4-byte multiple before transfer, so an
-         * exact-size allocation would be written past its end when
-         * total_log_length is not a multiple of 4. */
         U8 *full = realloc(log_buf, pel_buffer_size(header.total_log_length));
 
         if (full == NULL)
@@ -487,12 +339,11 @@ static int check_persistent_event_log(int fd, struct nvme_passthru_cmd *cmd)
             while (fetched < (size_t)header.total_log_length)
             {
                 size_t remaining = (size_t)header.total_log_length - fetched;
-                U32 chunk = (remaining > PEL_FETCH_CHUNK) ? PEL_FETCH_CHUNK : (U32)remaining;
+                U32 chunk = (remaining > PEL_FETCH_CHUNK) ? PEL_FETCH_CHUNK
+                                                          : (U32)remaining;
 
-                /* Log page transfers are dword-granular; round the
-                 * final chunk up and clamp the byte count after. */
                 chunk = (chunk + DW_IN_BYTES - 1U) & ~(DW_IN_BYTES - 1U);
-                if (get_log_page(fd, cmd, LID_PERSISTENT_EVENT_LOG, NONE,
+                if (get_log_page(fd, cmd, NVME_LID_PERSISTENT_EVENT_LOG, 0U,
                                  log_buf + fetched, chunk, (U64)fetched) != 0)
                 {
                     WARN("PEL fetch stopped at %zu of %llu bytes; summarizing the partial log",
@@ -520,374 +371,1415 @@ static int check_persistent_event_log(int fd, struct nvme_passthru_cmd *cmd)
     if (parse_pel_events(log_buf, fetched, header_len,
                          header.total_number_of_events, &summary) != 0)
     {
-        fprintf(stderr, "[ERROR] failed to parse Persistent Event Log events\n");
+        ERROR("failed to parse Persistent Event Log events");
         free(log_buf);
         return -1;
     }
-    print_pel_summary(stdout, &header, &summary, fetched);
+    if (!g_opt.json && !g_opt.quiet)
+    {
+        U32 i;
+
+        print_pel_summary(stdout, &header, &summary, fetched);
+        /* Decode selected event payloads. */
+        for (i = 0U; i < summary.listed_count; i++)
+        {
+            const struct pel_event_info *ev = &summary.listed[i];
+            const U8 *payload = log_buf + ev->payload_offset;
+
+            if (ev->event_type == 0x0CU)
+            {
+                bool over = false;
+                U16 kelvin = 0U;
+
+                if (pel_decode_thermal_excursion(payload, ev->event_length,
+                                                 &over, &kelvin) == 0)
+                {
+                    INFO("Event %u thermal excursion: %s-temperature, %d C (%u K)",
+                         i, over ? "over" : "under", (int)kelvin - 273,
+                         (unsigned int)kelvin);
+                }
+            }
+            else if (ev->event_type == 0x00U &&
+                     ev->event_length >= SMART_LOG_LEN)
+            {
+                struct smart_health snap;
+
+                if (pel_decode_smart_snapshot(payload, ev->event_length,
+                                              &snap) == 0)
+                {
+                    INFO("Event %u SMART snapshot: spare %u%%, used %u%%, temp %d C",
+                         i, (unsigned int)snap.available_spare_pct,
+                         (unsigned int)snap.percentage_used,
+                         snap.composite_temp_celsius);
+                }
+            }
+        }
+    }
     free(log_buf);
     return 0;
 }
 
-int print_info(struct analysis_info *info)
+/* ------------------------------------------------------------------ */
+/* Per-device check                                                    */
+/* ------------------------------------------------------------------ */
+
+struct device_result
 {
-    if (info == NULL)
+    bool exec_error;
+    bool have_verdict;
+    enum health_verdict verdict;
+    bool ctrl_valid;
+    struct identify_controller ctrl;
+    bool ns_valid;
+    U32 nsid;
+    struct identify_namespace ns;
+    bool smart_valid;
+    struct smart_health smart;
+    struct health_assessment_ex assessment;
+};
+
+static void aggregate_verdict(struct device_result *result,
+                              enum health_verdict verdict)
+{
+    if (!result->have_verdict || verdict > result->verdict)
     {
-        fprintf(stderr, "[ERROR] print_info: info is NULL\n");
+        result->verdict = verdict;
+    }
+    result->have_verdict = true;
+}
+
+static void timestamp_utc(char *buf, size_t buf_len)
+{
+    time_t now = time(NULL);
+    struct tm tm_utc;
+
+    if (gmtime_r(&now, &tm_utc) == NULL ||
+        strftime(buf, buf_len, "%Y-%m-%dT%H:%M:%SZ", &tm_utc) == 0U)
+    {
+        snprintf(buf, buf_len, "unknown-time");
+    }
+}
+
+static void append_history(const char *device, U32 nsid,
+                           const struct smart_health *smart,
+                           const struct health_assessment *assessment)
+{
+    char record[1024];
+    char stamp[32];
+    FILE *fp;
+    long size;
+
+    if (g_opt.history_path == NULL)
+    {
+        return;
+    }
+    timestamp_utc(stamp, sizeof(stamp));
+    if (format_history_record(record, sizeof(record), g_opt.history_format,
+                              stamp, device, nsid, smart, assessment) < 0)
+    {
+        WARN("history record formatting failed; record not appended");
+        return;
+    }
+    fp = fopen(g_opt.history_path, "a");
+    if (fp == NULL)
+    {
+        WARN("cannot open history file '%s': %s", g_opt.history_path,
+             strerror(errno));
+        return;
+    }
+    size = ftell(fp);
+    if (size == 0L && g_opt.history_format == HISTORY_FORMAT_CSV)
+    {
+        fprintf(fp, "%s\n", history_csv_header);
+    }
+    fprintf(fp, "%s\n", record);
+    fclose(fp);
+}
+
+/* Fetch one optional extended log page and hand the buffer to a
+ * print callback. Returns 0 on success/skip, -1 on execution
+ * error. support_advertised follows optional_fetch_skippable(). */
+typedef void (*log_print_fn)(const U8 *buf, size_t len, void *ctx);
+
+static int fetch_optional_log(int fd, struct nvme_passthru_cmd *cmd, U8 lid,
+                              U32 nsid, U32 len, const char *name,
+                              bool support_advertised, log_print_fn print_fn,
+                              void *ctx)
+{
+    U8 *buf;
+    int status;
+
+    buf = malloc(len);
+    if (buf == NULL)
+    {
+        ERROR("failed to allocate %u-byte buffer for %s: %s", len, name,
+              strerror(errno));
         return -1;
     }
-
-    if (!info->ctrl_valid)
+    status = get_log_page(fd, cmd, lid, nsid, buf, len, 0U);
+    if (status != 0)
     {
-        INFO("Identify Controller data: not available");
-    }
-    else
-    {
-        INFO("PCI Vendor ID: 0x%04x", le16_from_bytes(info->vid));
-        INFO("PCI Subsystem Vendor ID: 0x%04x", le16_from_bytes(info->ssvid));
-        INFO("Serial Number: %.*s", trimmed_len(info->sn, sizeof(info->sn)), info->sn);
-        INFO("Model Number: %.*s", trimmed_len(info->mn, sizeof(info->mn)), info->mn);
-        INFO("Firmware Revision: %.*s", trimmed_len(info->fr, sizeof(info->fr)), info->fr);
-        INFO("Number of Namespaces (NN): %u", info->nn);
-        print_u128_field("Total NVM Capacity (TNVMCAP)", info->tnvmcap);
-        print_u128_field("Unallocated NVM Capacity (UNVMCAP)", info->unvmcap);
-    }
-
-    if (!info->ns_valid)
-    {
-        INFO("Identify Namespace data: not available");
-        return 0;
-    }
-
-    {
-        U64 nsze = le64_from_bytes(info->nsze);
-        U64 ncap = le64_from_bytes(info->ncap);
-        U64 nuse = le64_from_bytes(info->nuse);
-
-        INFO("Namespace ID checked: %u", info->nsid);
-        INFO("Namespace Size (NSZE): %" PRIu64 " LBA", nsze);
-        INFO("Namespace Capacity (NCAP): %" PRIu64 " LBA", ncap);
-        INFO("Namespace Utilization (NUSE): %" PRIu64 " LBA", nuse);
-        if (info->lba_size_bytes > 0U)
+        if (optional_fetch_skippable(status, support_advertised))
         {
-            unsigned __int128 capacity_bytes;
-
-            INFO("LBA size: %" PRIu64 " bytes", info->lba_size_bytes);
-            capacity_bytes = (unsigned __int128)nsze * (unsigned __int128)info->lba_size_bytes;
-            print_u128_value("Namespace capacity (NSZE x LBA size)", capacity_bytes);
+            INFO("%s (LID 0x%02x) not supported by device (SC=0x02), skipped",
+                 name, lid);
+            free(buf);
+            return 0;
         }
-        else
-        {
-            INFO("LBA size: unknown (LBADS out of range); capacity in bytes not computed");
-        }
-        print_u128_field("NVM Capacity (NVMCAP)", info->nvmcap);
+        ERROR("Get %s log page (LID 0x%02x) failed", name, lid);
+        free(buf);
+        return -1;
     }
+    if (!g_opt.json && !g_opt.quiet && print_fn != NULL)
+    {
+        print_fn(buf, len, ctx);
+    }
+    free(buf);
     return 0;
 }
 
-static void print_usage(const char *prog)
+static void print_error_info_cb(const U8 *buf, size_t len, void *ctx)
 {
-    fprintf(stderr, "Usage: %s <nvme-device> <bdf>\n", prog);
-    fprintf(stderr, "  <nvme-device>  NVMe device path, e.g. /dev/nvme0n1 (requires root/sudo)\n");
-    fprintf(stderr, "  <bdf>          PCI BDF, e.g. 00:03.0 (currently informational only)\n");
-    fprintf(stderr, "Exit codes: 0 = health PASS, 1 = execution error (checks incomplete),\n");
-    fprintf(stderr, "            2 = health WARN, 3 = health FAIL\n");
-}
+    struct error_info_log log;
 
-int main(int argc, char *argv[])
-{
-    const char *ctrl, *bdf;
-    int fd;
-    struct analysis_info info;
-    struct nvme_passthru_cmd adm_cmd;
-    void *payload;
-    U32 payload_len = LC_IN_BYTES;
-    U32 num_of_ns = 0U;
-    U32 target_nsid = DEFAULT_NSID;
-    U32 supported_log_pages[8] = {0U}; // 256 bits, each bit represents a log page
-    bool supported_known = false;
-    /* Exit-code model: an execution error (a check could not run)
-     * yields exit 1 and takes precedence; otherwise the SMART
-     * health verdict decides (PASS 0, WARN 2, FAIL 3). When SMART
-     * is unavailable there is no verdict, which is itself an
-     * execution error. An optional log page (LID 00h/0Dh/C0h) that
-     * the device rejects with SC=02h is not an execution error: it
-     * is skipped with an INFO line (classify_log_page_fetch) so
-     * the verdict exit code still surfaces. */
-    bool exec_error = false;
-    bool have_verdict = false;
-    enum health_verdict verdict = HEALTH_PASS;
-
-    if (argc != 3)
+    (void)ctx;
+    if (parse_error_info_log(buf, len, &log) == 0)
     {
-        fprintf(stderr, "[ERROR] invalid number of arguments: got %d, expected 2\n", argc - 1);
-        print_usage(argv[0]);
-        return EXIT_FAILURE;
-    }
-
-    ctrl = argv[1];
-    bdf  = argv[2];
-    fd = open(ctrl, O_RDWR);
-    if (fd < 0)
-    {
-        fprintf(stderr, "[ERROR] failed to open device '%s': %s\n", ctrl, strerror(errno));
-        return EXIT_FAILURE;
-    }
-    INFO("Device opened successfully: %s (BDF %s; BDF is currently informational only)", ctrl, bdf);
-
-    payload = malloc(payload_len);
-    if (payload == NULL)
-    {
-        fprintf(stderr, "[ERROR] failed to allocate %u-byte payload buffer: %s\n",
-                payload_len, strerror(errno));
-        close(fd);
-        return EXIT_FAILURE;
-    }
-
-    memset(&info, 0, sizeof(info));
-    info.nsid = target_nsid;
-
-    /* Identify Controller. NSID is not applicable for CNS 01h and is
-     * set to 0. Without NN from this step the namespace checks below
-     * cannot run, so a failure here is fatal. */
-    if (send_admin_cmd(fd, &adm_cmd, IDENTIFY_OPCODE, NONE, payload, payload_len, CNS_IDENTIFY_CTRL, NONE, NONE, NONE, NONE) == 0)
-    {
-        const struct identify_ctrl_data *ctrl_data = (const struct identify_ctrl_data *)payload;
-
-        memcpy(info.vid, ctrl_data->vid, sizeof(info.vid));
-        memcpy(info.ssvid, ctrl_data->ssvid, sizeof(info.ssvid));
-        memcpy(info.sn, ctrl_data->sn, sizeof(info.sn));
-        memcpy(info.mn, ctrl_data->mn, sizeof(info.mn));
-        memcpy(info.fr, ctrl_data->fr, sizeof(info.fr));
-        memcpy(info.tnvmcap, ctrl_data->tnvmcap, sizeof(info.tnvmcap));
-        memcpy(info.unvmcap, ctrl_data->unvmcap, sizeof(info.unvmcap));
-        num_of_ns = le32_from_bytes(ctrl_data->nn);
-        info.nn = num_of_ns;
-        info.ctrl_valid = true;
+        print_error_info_log(stdout, &log);
     }
     else
     {
-        fprintf(stderr, "[ERROR] Identify Controller (CNS 0x%02x) failed; cannot continue\n",
-                CNS_IDENTIFY_CTRL);
-        free(payload);
-        close(fd);
-        return EXIT_FAILURE;
+        WARN("failed to parse Error Information log page");
     }
+}
 
-    if (num_of_ns == 0U)
+static void print_fw_slot_cb(const U8 *buf, size_t len, void *ctx)
+{
+    struct fw_slot_info info;
+
+    (void)ctx;
+    if (parse_fw_slot_info(buf, len, &info) == 0)
     {
-        WARN("Controller reports NN=0; namespace checks are skipped and SMART will use broadcast NSID 0x%08x",
-             NSID_BROADCAST);
-        target_nsid = NSID_BROADCAST;
-        info.nsid = target_nsid;
+        print_fw_slot_info(stdout, &info);
     }
-
-    /* Identify Namespace for the explicit target NSID. The same
-     * target_nsid is used for the SMART log page below so both steps
-     * refer to the same namespace. (Multi-namespace iteration over
-     * 1..NN is planned; see README.) */
-    if (num_of_ns > 0U)
+    else
     {
-        if (send_admin_cmd(fd, &adm_cmd, IDENTIFY_OPCODE, target_nsid, payload, payload_len, CNS_IDENTIFY_NS, NONE, NONE, NONE, NONE) == 0)
-        {
-            const struct identify_ns_data *ns_data = (const struct identify_ns_data *)payload;
-
-            memcpy(info.nsze, ns_data->nsze, sizeof(info.nsze));
-            memcpy(info.ncap, ns_data->ncap, sizeof(info.ncap));
-            memcpy(info.nuse, ns_data->nuse, sizeof(info.nuse));
-            /* NVMCAP is a 128-bit field: copy all 16 bytes. The
-             * previous code copied only sizeof(U64) bytes and
-             * silently truncated the capacity. */
-            memcpy(info.nvmcap, ns_data->nvmcap, sizeof(info.nvmcap));
-            info.lba_size_bytes = lba_size_from_ns(ns_data);
-            info.ns_valid = true;
-        }
-        else
-        {
-            fprintf(stderr, "[ERROR] Identify Namespace (NSID %u) failed\n", target_nsid);
-            exec_error = true;
-        }
+        WARN("failed to parse Firmware Slot Information log page");
     }
+}
 
-    /* Get Supported Log Pages (LID 00h, 1024 bytes: 256 entries of
-     * 4 bytes, bit 0 of each entry means "supported"). This page
-     * is optional: a device that rejects it with SC=02h (observed
-     * on QEMU's NVMe model) is skipped with an INFO line and the
-     * support-gated checks below fall back to attempting SMART and
-     * PEL directly; only a real fetch failure is an execution
-     * error. */
+static void print_changed_ns_cb(const U8 *buf, size_t len, void *ctx)
+{
+    U32 ids[64];
+    bool overflow = false;
+    int n;
+    int i;
+
+    (void)ctx;
+    n = parse_changed_ns_list(buf, len, ids, 64U, &overflow);
+    if (n < 0)
     {
-        int sup_status = get_log_page(fd, &adm_cmd, LID_SUP_LOG_PAGES, NONE,
-                                      payload, 1024U, 0U);
+        WARN("failed to parse Changed Namespace List");
+        return;
+    }
+    INFO("--- Changed Namespace List (LID 04h): %d namespaces%s ---", n,
+         overflow ? " (list overflowed: more than 1024 changed)" : "");
+    for (i = 0; i < n; i++)
+    {
+        INFO("Changed NSID: %u", ids[i]);
+    }
+}
 
-        if (sup_status == 0)
+static void print_cmd_supported_cb(const U8 *buf, size_t len, void *ctx)
+{
+    struct commands_supported cmds;
+
+    (void)ctx;
+    if (parse_commands_supported(buf, len, &cmds) == 0)
+    {
+        print_commands_supported(stdout, &cmds, g_opt.verbose);
+    }
+    else
+    {
+        WARN("failed to parse Commands Supported and Effects log page");
+    }
+}
+
+static void print_self_test_cb(const U8 *buf, size_t len, void *ctx)
+{
+    struct device_self_test_log log;
+
+    (void)ctx;
+    if (parse_device_self_test(buf, len, &log) == 0)
+    {
+        print_device_self_test(stdout, &log);
+    }
+    else
+    {
+        WARN("failed to parse Device Self-test log page");
+    }
+}
+
+static void print_telemetry_cb(const U8 *buf, size_t len, void *ctx)
+{
+    struct telemetry_header hdr;
+
+    (void)ctx;
+    if (parse_telemetry_header(buf, len, &hdr) == 0)
+    {
+        print_telemetry_header(stdout, &hdr);
+    }
+    else
+    {
+        WARN("failed to parse Telemetry Host-Initiated header");
+    }
+}
+
+static void print_eg_info_cb(const U8 *buf, size_t len, void *ctx)
+{
+    struct endurance_group_info info;
+
+    (void)ctx;
+    if (parse_endurance_group_info(buf, len, &info) == 0)
+    {
+        print_endurance_group_info(stdout, &info);
+    }
+    else
+    {
+        WARN("failed to parse Endurance Group Information log page");
+    }
+}
+
+static void print_ana_cb(const U8 *buf, size_t len, void *ctx)
+{
+    struct ana_log log;
+
+    (void)ctx;
+    if (parse_ana_log(buf, len, &log) == 0)
+    {
+        print_ana_log(stdout, &log);
+    }
+    else
+    {
+        WARN("failed to parse ANA log page");
+    }
+}
+
+static void print_sanitize_cb(const U8 *buf, size_t len, void *ctx)
+{
+    struct sanitize_status st;
+
+    (void)ctx;
+    if (parse_sanitize_status(buf, len, &st) == 0)
+    {
+        print_sanitize_status(stdout, &st);
+    }
+    else
+    {
+        WARN("failed to parse Sanitize Status log page");
+    }
+}
+
+static void print_feature_ids_cb(const U8 *buf, size_t len, void *ctx)
+{
+    struct supported_entries entries;
+    unsigned int i;
+
+    (void)ctx;
+    if (parse_supported_entries(buf, len, &entries) == 0)
+    {
+        INFO("--- Feature Identifiers Supported (LID 12h): %u supported ---",
+             entries.supported_count);
+        if (g_opt.verbose)
         {
-            U16 i;
-
-            supported_known = true;
-            for (i = 0U; i <= 0xFFU; i++)
+            for (i = 0U; i < 256U; i++)
             {
-                if (((U8 *)payload)[i * 4U] & 1U)
+                if (supported_entries_has(&entries, (U8)i))
                 {
-                    SET_BIT(supported_log_pages, LOG_PAGE_BITS_PER_WORD, i);
+                    INFO("Feature ID 0x%02x supported", i);
                 }
             }
         }
-        else if (classify_log_page_fetch(LID_SUP_LOG_PAGES, sup_status) ==
+    }
+    else
+    {
+        WARN("failed to parse Feature Identifiers Supported log page");
+    }
+}
+
+/* Check SMART for one namespace and fold the verdict into result. */
+static void check_smart_for_nsid(int fd, struct nvme_passthru_cmd *cmd,
+                                 const char *device, U32 nsid,
+                                 struct device_result *result)
+{
+    U8 buf[SMART_LOG_LEN];
+    struct smart_health smart;
+    struct health_thresholds thresholds;
+    u128_t capacity = 0;
+
+    if (get_log_page(fd, cmd, NVME_LID_SMART_HEALTH, nsid, buf,
+                     SMART_LOG_LEN, 0U) != 0)
+    {
+        ERROR("Get SMART/Health log page (LID 0x%02x, NSID %u) failed",
+              NVME_LID_SMART_HEALTH, nsid);
+        result->exec_error = true;
+        return;
+    }
+    if (parse_smart_health(buf, SMART_LOG_LEN, &smart) != 0)
+    {
+        ERROR("failed to parse SMART/Health log page data (NSID %u)", nsid);
+        result->exec_error = true;
+        return;
+    }
+    thresholds.wctemp_kelvin = result->ctrl_valid
+                                   ? result->ctrl.wctemp_kelvin : 0U;
+    thresholds.cctemp_kelvin = result->ctrl_valid
+                                   ? result->ctrl.cctemp_kelvin : 0U;
+    if (result->ctrl_valid)
+    {
+        capacity = result->ctrl.tnvmcap;
+    }
+    if (assess_smart_health_ex(&smart, &thresholds, capacity,
+                               &result->assessment) != 0)
+    {
+        ERROR("failed to assess SMART/Health data (NSID %u)", nsid);
+        result->exec_error = true;
+        return;
+    }
+    result->smart = smart;
+    result->smart_valid = true;
+    aggregate_verdict(result, result->assessment.base.verdict);
+    append_history(device, nsid, &smart, &result->assessment.base);
+
+    if (!g_opt.json && !g_opt.quiet)
+    {
+        print_smart_health_ex(stdout, &smart, &result->assessment);
+        print_health_reasons_ex(stdout, &smart, &result->assessment);
+        print_health_estimates(stdout, &result->assessment);
+    }
+}
+
+/* Open one device and run the full check set. */
+static void check_device(const char *device, struct device_result *result)
+{
+    int fd;
+    struct nvme_passthru_cmd cmd;
+    U8 *payload;
+    struct supported_log_pages supported;
+    bool supported_known = false;
+    U32 target_nsid;
+    U32 nsids[64];
+    int nsid_count = 0;
+    int i;
+
+    memset(result, 0, sizeof(*result));
+    result->verdict = HEALTH_PASS;
+
+    fd = open(device, O_RDWR);
+    if (fd < 0)
+    {
+        if (errno == EACCES || errno == EPERM)
+        {
+            ERROR("failed to open device '%s': %s. NVMe passthru needs root/sudo",
+                  device, strerror(errno));
+        }
+        else
+        {
+            ERROR("failed to open device '%s': %s", device, strerror(errno));
+        }
+        result->exec_error = true;
+        return;
+    }
+    INFO("Device opened successfully: %s%s%s%s", device,
+         (g_opt.bdf != NULL) ? " (BDF " : "",
+         (g_opt.bdf != NULL) ? g_opt.bdf : "",
+         (g_opt.bdf != NULL) ? ")" : "");
+    if (g_opt.bdf != NULL && !g_opt.json && !g_opt.quiet)
+    {
+        INFO("BDF is informational only; the device path selects the device");
+    }
+
+    payload = malloc(LC_IN_BYTES);
+    if (payload == NULL)
+    {
+        ERROR("failed to allocate %u-byte payload buffer: %s", LC_IN_BYTES,
+              strerror(errno));
+        close(fd);
+        result->exec_error = true;
+        return;
+    }
+
+    /* Identify Controller (fatal without it: NN and the temperature
+     * thresholds come from here). */
+    if (identify(fd, &cmd, 0U, CNS_IDENTIFY_CTRL, payload, LC_IN_BYTES) != 0 ||
+        parse_identify_controller(payload, LC_IN_BYTES, &result->ctrl) != 0)
+    {
+        ERROR("Identify Controller (CNS 0x%02x) failed; cannot continue",
+              CNS_IDENTIFY_CTRL);
+        free(payload);
+        close(fd);
+        result->exec_error = true;
+        return;
+    }
+    result->ctrl_valid = true;
+    if (!g_opt.json && !g_opt.quiet)
+    {
+        print_identify_controller(stdout, &result->ctrl, g_opt.verbose);
+    }
+
+    /* Namespace selection: explicit --namespace, all active
+     * namespaces, or the default NSID 1. */
+    target_nsid = g_opt.nsid_set ? g_opt.nsid : DEFAULT_NSID;
+    if (result->ctrl.nn == 0U)
+    {
+        WARN("Controller reports NN=0; SMART will use broadcast NSID 0x%08x",
+             NSID_BROADCAST);
+        nsids[0] = NSID_BROADCAST;
+        nsid_count = 1;
+    }
+    else if (g_opt.all_namespaces)
+    {
+        if (identify(fd, &cmd, 0U, CNS_ACTIVE_NS_LIST, payload,
+                     LC_IN_BYTES) == 0)
+        {
+            nsid_count = parse_nsid_list(payload, LC_IN_BYTES, nsids, 64U);
+        }
+        if (nsid_count <= 0)
+        {
+            WARN("Active Namespace List unavailable; falling back to NSID %u",
+                 target_nsid);
+            nsids[0] = target_nsid;
+            nsid_count = 1;
+        }
+    }
+    else
+    {
+        nsids[0] = target_nsid;
+        nsid_count = 1;
+    }
+    result->nsid = nsids[0];
+
+    /* Identify Namespace for the primary target. */
+    if (result->ctrl.nn > 0U && nsids[0] != NSID_BROADCAST)
+    {
+        if (identify(fd, &cmd, nsids[0], CNS_IDENTIFY_NS, payload,
+                     LC_IN_BYTES) == 0 &&
+            parse_identify_namespace(payload, LC_IN_BYTES, &result->ns) == 0)
+        {
+            result->ns_valid = true;
+            if (!g_opt.json && !g_opt.quiet)
+            {
+                print_identify_namespace(stdout, nsids[0], &result->ns,
+                                         g_opt.verbose);
+            }
+        }
+        else
+        {
+            ERROR("Identify Namespace (NSID %u) failed", nsids[0]);
+            result->exec_error = true;
+        }
+    }
+
+    /* Verbose CNS extras: namespace descriptors and UUID list. */
+    if (g_opt.verbose && result->ctrl.nn > 0U && nsids[0] != NSID_BROADCAST)
+    {
+        if (identify(fd, &cmd, nsids[0], CNS_NS_DESCRIPTOR, payload,
+                     LC_IN_BYTES) == 0)
+        {
+            struct ns_descriptor descs[NS_DESCRIPTOR_MAX];
+            int n = parse_ns_descriptors(payload, LC_IN_BYTES, descs,
+                                         NS_DESCRIPTOR_MAX);
+            int d;
+
+            INFO("Namespace descriptors for NSID %u: %d", nsids[0], n);
+            for (d = 0; d < n; d++)
+            {
+                unsigned int b;
+
+                INFO("Descriptor %d: %s (%u bytes)", d,
+                     ns_descriptor_type_name(descs[d].nid_type),
+                     (unsigned int)descs[d].nid_length);
+                if (!g_opt.json && !g_opt.quiet)
+                {
+                    fputs("[INFO]   NID: ", stdout);
+                    for (b = 0U; b < descs[d].nid_length && b < 16U; b++)
+                    {
+                        fprintf(stdout, "%02x", (unsigned int)descs[d].nid[b]);
+                    }
+                    fputc('\n', stdout);
+                }
+            }
+        }
+        if (identify(fd, &cmd, 0U, CNS_UUID_LIST, payload, LC_IN_BYTES) == 0)
+        {
+            struct uuid_entry uuids[UUID_LIST_MAX];
+            int n = parse_uuid_list(payload, LC_IN_BYTES, uuids,
+                                    UUID_LIST_MAX);
+            int present = 0;
+            int u;
+
+            for (u = 0; u < n; u++)
+            {
+                if (uuids[u].present)
+                {
+                    present++;
+                }
+            }
+            INFO("UUID List: %d entries, %d populated", n, present);
+        }
+    }
+
+    /* Supported Log Pages (optional page; SC=02h skip semantics). */
+    {
+        int sup_status = get_log_page(fd, &cmd, NVME_LID_SUPPORTED_LOG_PAGES,
+                                      0U, payload, SUPPORTED_LOG_PAGES_LEN,
+                                      0U);
+
+        if (sup_status == 0 &&
+            parse_supported_log_pages(payload, SUPPORTED_LOG_PAGES_LEN,
+                                      &supported) == 0)
+        {
+            supported_known = true;
+            if (g_opt.verbose && !g_opt.json && !g_opt.quiet)
+            {
+                print_supported_log_pages(stdout, &supported);
+            }
+        }
+        else if (classify_log_page_fetch(NVME_LID_SUPPORTED_LOG_PAGES,
+                                         sup_status) ==
                  LOG_PAGE_FETCH_SKIPPED_UNSUPPORTED)
         {
             INFO("Supported Log Pages (LID 0x%02x) not supported by device (SC=0x02), skipped; support checks will be skipped",
-                 LID_SUP_LOG_PAGES);
+                 NVME_LID_SUPPORTED_LOG_PAGES);
+        }
+        else if (sup_status == 0)
+        {
+            ERROR("failed to parse Supported Log Pages data");
+            result->exec_error = true;
         }
         else
         {
-            fprintf(stderr, "[ERROR] Get Supported Log Pages (LID 0x%02x) failed; support checks will be skipped\n",
-                    LID_SUP_LOG_PAGES);
-            exec_error = true;
+            ERROR("Get Supported Log Pages (LID 0x%02x) failed; support checks will be skipped",
+                  NVME_LID_SUPPORTED_LOG_PAGES);
+            result->exec_error = true;
         }
     }
 
-    /* Get SMART/Health Information log page (LID 02h).
-     * NSID semantics: a specific NSID requests namespace-level SMART
-     * data; NSID_BROADCAST (FFFFFFFFh) requests controller-level
-     * SMART data. The previous code passed num_of_ns (NN) as the
-     * NSID, which is wrong: NN is a count, not an identifier, and it
-     * only happened to equal NSID 1 when NN==1. Use target_nsid, the
-     * same explicit NSID as Identify Namespace above. SMART is
-     * required for the verdict, so any fetch failure here -
-     * including SC=02h - stays an execution error; the SC=02h skip
-     * in classify_log_page_fetch applies only to optional pages. */
-    if (supported_known && !CHK_BIT(supported_log_pages, LOG_PAGE_BITS_PER_WORD, LID_SMART_INFO))
+    /* SMART per selected namespace (required for the verdict). */
+    if (supported_known && !supported.supported[NVME_LID_SMART_HEALTH])
     {
-        INFO("SMART/Health log page (LID 0x%02x) is not reported as supported; no health verdict is possible", LID_SMART_INFO);
-        exec_error = true;
+        INFO("SMART/Health log page (LID 0x%02x) is not reported as supported; no health verdict is possible",
+             NVME_LID_SMART_HEALTH);
+        result->exec_error = true;
     }
     else
     {
-        if (get_log_page(fd, &adm_cmd, LID_SMART_INFO, target_nsid, payload, SMART_LOG_LEN, 0U) == 0)
+        for (i = 0; i < nsid_count; i++)
         {
-            struct smart_health smart;
-            struct health_assessment assessment;
-
-            if (parse_smart_health((const U8 *)payload, SMART_LOG_LEN, &smart) == 0 &&
-                assess_smart_health(&smart, &assessment) == 0)
+            if (nsid_count > 1)
             {
-                print_smart_health(stdout, &smart, &assessment);
-                verdict = assessment.verdict;
-                have_verdict = true;
+                INFO("--- SMART for NSID %u (%d of %d) ---", nsids[i],
+                     i + 1, nsid_count);
             }
-            else
+            check_smart_for_nsid(fd, &cmd, device, nsids[i], result);
+        }
+    }
+
+    /* Persistent Event Log (optional). */
+    if (supported_known &&
+        !supported.supported[NVME_LID_PERSISTENT_EVENT_LOG])
+    {
+        INFO("Persistent Event Log (LID 0x%02x) is not reported as supported; skipping",
+             NVME_LID_PERSISTENT_EVENT_LOG);
+    }
+    else if (check_persistent_event_log(fd, &cmd) < 0)
+    {
+        result->exec_error = true;
+    }
+
+    /* OCP SMART Extended (optional; only when advertised, matching
+     * the 1.x behaviour of gating on the Supported Log Pages bit). */
+    if (supported_known && supported.supported[NVME_LID_OCP_SMART_EXT])
+    {
+        int ocp_status = get_log_page(fd, &cmd, NVME_LID_OCP_SMART_EXT, 0U,
+                                      payload, OCP_SMART_EXT_LEN, 0U);
+
+        if (ocp_status == 0)
+        {
+            struct ocp_smart_ext ext;
+
+            if (parse_ocp_smart_ext(payload, OCP_SMART_EXT_LEN, &ext) == 0)
             {
-                fprintf(stderr, "[ERROR] failed to parse SMART/Health log page data\n");
-                exec_error = true;
-            }
-        }
-        else
-        {
-            fprintf(stderr, "[ERROR] Get SMART/Health log page (LID 0x%02x, NSID %u) failed\n",
-                    LID_SMART_INFO, target_nsid);
-            exec_error = true;
-        }
-    }
-
-    /* Get Persistent Event Log (LID 0Dh): read the header for the
-     * Total Log Length, fetch the complete log in chunks, and
-     * summarize the events by type (per-type payloads are listed
-     * by type and length, not decoded). */
-    if (supported_known && !CHK_BIT(supported_log_pages, LOG_PAGE_BITS_PER_WORD, LID_PERSISTENT_EVENT_LOG))
-    {
-        INFO("Persistent Event Log (LID 0x%02x) is not reported as supported; skipping", LID_PERSISTENT_EVENT_LOG);
-    }
-    else if (check_persistent_event_log(fd, &adm_cmd) < 0)
-    {
-        /* Return 1 (SC=02h, device does not support the PEL) is a
-         * skip, not an execution error; see the function's
-         * contract. Only -1 lands here. */
-        exec_error = true;
-    }
-
-    if (CHK_BIT(supported_log_pages, LOG_PAGE_BITS_PER_WORD, LID_TLMY_HOST_INIT_LOG))
-    {
-        /* Get Telemetry Host-Initiated log page (LID 07h, OCP).
-         * Fetch-only: telemetry data areas are vendor-defined and
-         * are not decoded by this tool. */
-        if (get_log_page(fd, &adm_cmd, LID_TLMY_HOST_INIT_LOG, NONE, payload, 512U, 0U) == 0)
-        {
-            INFO("Telemetry Host-Initiated log page fetched (512 bytes); telemetry contents are vendor-defined and are not decoded");
-        }
-        else
-        {
-            fprintf(stderr, "[ERROR] Get Telemetry Host-Initiated log page (LID 0x%02x) failed\n",
-                    LID_TLMY_HOST_INIT_LOG);
-            exec_error = true;
-        }
-    }
-
-    if (CHK_BIT(supported_log_pages, LOG_PAGE_BITS_PER_WORD, LID_SMART_INFO_EXT))
-    {
-        /* Get OCP SMART Extended log page (LID C0h) and parse it
-         * with the OCP Datacenter SSD layout. The parser reports
-         * whether the page GUID matches the OCP C0h GUID; a
-         * mismatch warns that the layout may be vendor-specific.
-         * The page is optional: SC=02h (device does not implement
-         * it despite the Supported Log Pages bit) is skipped, not
-         * an execution error. */
-        {
-            int ocp_status = get_log_page(fd, &adm_cmd, LID_SMART_INFO_EXT, NONE,
-                                          payload, OCP_SMART_EXT_LEN, 0U);
-
-            if (ocp_status == 0)
-            {
-                struct ocp_smart_ext ext;
-
-                if (parse_ocp_smart_ext((const U8 *)payload, OCP_SMART_EXT_LEN, &ext) == 0)
+                if (!g_opt.json && !g_opt.quiet)
                 {
                     print_ocp_smart_ext(stdout, &ext);
                 }
-                else
-                {
-                    fprintf(stderr, "[ERROR] failed to parse OCP SMART Extended log page data\n");
-                    exec_error = true;
-                }
-            }
-            else if (classify_log_page_fetch(LID_SMART_INFO_EXT, ocp_status) ==
-                     LOG_PAGE_FETCH_SKIPPED_UNSUPPORTED)
-            {
-                INFO("OCP SMART Extended log page (LID 0x%02x) not supported by device (SC=0x02), skipped",
-                     LID_SMART_INFO_EXT);
             }
             else
             {
-                fprintf(stderr, "[ERROR] Get OCP SMART Extended log page (LID 0x%02x) failed\n",
-                        LID_SMART_INFO_EXT);
-                exec_error = true;
+                ERROR("failed to parse OCP SMART Extended log page data");
+                result->exec_error = true;
             }
+        }
+        else if (classify_log_page_fetch(NVME_LID_OCP_SMART_EXT, ocp_status) ==
+                 LOG_PAGE_FETCH_SKIPPED_UNSUPPORTED)
+        {
+            INFO("OCP SMART Extended log page (LID 0x%02x) not supported by device (SC=0x02), skipped",
+                 NVME_LID_OCP_SMART_EXT);
+        }
+        else
+        {
+            ERROR("Get OCP SMART Extended log page (LID 0x%02x) failed",
+                  NVME_LID_OCP_SMART_EXT);
+            result->exec_error = true;
         }
     }
 
-    if (print_info(&info) != 0)
+    /* Extended log set (read-only). Each page is fetched when the
+     * device advertises it, or attempted-and-skipped on SC=02h
+     * when support is unknown. */
+    if (g_opt.extra_logs)
     {
-        exec_error = true;
+        static const struct
+        {
+            U8 lid;
+            U32 len;
+            const char *name;
+            log_print_fn print_fn;
+        } extra[] = {
+            { NVME_LID_ERROR_INFO, 512U, "Error Information", print_error_info_cb },
+            { NVME_LID_FW_SLOT_INFO, FW_SLOT_INFO_LEN, "Firmware Slot Information", print_fw_slot_cb },
+            { NVME_LID_CHANGED_NS_LIST, LC_IN_BYTES, "Changed Namespace List", print_changed_ns_cb },
+            { NVME_LID_CMD_SUPPORTED, CMD_SUPPORTED_LEN, "Commands Supported and Effects", print_cmd_supported_cb },
+            { NVME_LID_DEVICE_SELF_TEST, DEVICE_SELF_TEST_LEN, "Device Self-test", print_self_test_cb },
+            { NVME_LID_TELEMETRY_HOST, TELEMETRY_HEADER_LEN, "Telemetry Host-Initiated", print_telemetry_cb },
+            { NVME_LID_ENDURANCE_GROUP, ENDURANCE_GROUP_INFO_LEN, "Endurance Group Information", print_eg_info_cb },
+            { NVME_LID_ANA, LC_IN_BYTES, "Asymmetric Namespace Access", print_ana_cb },
+            { NVME_LID_FEATURE_IDS, 1024U, "Feature Identifiers Supported", print_feature_ids_cb },
+            { NVME_LID_SANITIZE_STATUS, SANITIZE_STATUS_LEN, "Sanitize Status", print_sanitize_cb },
+        };
+        size_t e;
+
+        for (e = 0U; e < sizeof(extra) / sizeof(extra[0]); e++)
+        {
+            bool advertised = supported_known &&
+                              supported.supported[extra[e].lid];
+
+            if (supported_known && !advertised)
+            {
+                if (g_opt.verbose)
+                {
+                    INFO("%s (LID 0x%02x) is not reported as supported; skipping",
+                         extra[e].name, extra[e].lid);
+                }
+                continue;
+            }
+            if (fetch_optional_log(fd, &cmd, extra[e].lid, 0U, extra[e].len,
+                                   extra[e].name, advertised,
+                                   extra[e].print_fn, NULL) != 0)
+            {
+                result->exec_error = true;
+            }
+        }
     }
 
     free(payload);
     if (close(fd) < 0)
     {
-        fprintf(stderr, "[ERROR] failed to close device '%s': %s\n", ctrl, strerror(errno));
-        exec_error = true;
+        ERROR("failed to close device '%s': %s", device, strerror(errno));
+        result->exec_error = true;
     }
     else
     {
         INFO("Device closed successfully");
     }
+}
 
-    if (exec_error || !have_verdict)
+static void print_device_json(const char *device,
+                              const struct device_result *result)
+{
+    printf("{");
+    printf("\"device\":");
+    json_write_escaped(stdout, device);
+    printf(",\"exec_error\":%s,", result->exec_error ? "true" : "false");
+    if (result->ctrl_valid)
     {
-        INFO("Overall result: execution error (exit code %d); checks are incomplete",
-             NVME_CHECKER_EXIT_EXEC_ERROR);
-        return NVME_CHECKER_EXIT_EXEC_ERROR;
+        printf("\"identify_controller\":");
+        print_identify_controller_json(stdout, &result->ctrl);
+        printf(",");
     }
-    INFO("Overall result: health %s (exit code %d)", health_verdict_name(verdict),
-         health_verdict_exit_code(verdict));
-    return health_verdict_exit_code(verdict);
+    if (result->ns_valid)
+    {
+        printf("\"identify_namespace\":");
+        print_identify_namespace_json(stdout, result->nsid, &result->ns);
+        printf(",");
+    }
+    if (result->smart_valid)
+    {
+        printf("\"smart\":");
+        print_smart_json(stdout, &result->smart, &result->assessment);
+        printf(",");
+    }
+    printf("\"verdict\":");
+    if (result->have_verdict)
+    {
+        printf("\"%s\"", health_verdict_name(result->verdict));
+    }
+    else
+    {
+        printf("null");
+    }
+    printf(",\"exit_code\":%d}", exit_code_for(result->exec_error,
+                                              result->have_verdict,
+                                              result->verdict));
+}
+
+/* ------------------------------------------------------------------ */
+/* Watch mode                                                          */
+/* ------------------------------------------------------------------ */
+
+static volatile sig_atomic_t g_watch_stop = 0;
+
+static void watch_signal_handler(int signo)
+{
+    (void)signo;
+    g_watch_stop = 1;
+}
+
+static int run_watch(const char *device)
+{
+    int fd;
+    struct nvme_passthru_cmd cmd;
+    U8 payload[LC_IN_BYTES];
+    struct identify_controller ctrl;
+    bool ctrl_valid = false;
+    U32 nsid;
+    struct smart_health prev_smart;
+    struct health_assessment prev_assessment;
+    bool have_prev = false;
+    long sample = 0L;
+    bool exec_error = false;
+    enum health_verdict last_verdict = HEALTH_PASS;
+    bool have_verdict = false;
+
+    fd = open(device, O_RDWR);
+    if (fd < 0)
+    {
+        ERROR("failed to open device '%s': %s", device, strerror(errno));
+        return exit_code_for(true, false, HEALTH_PASS);
+    }
+    if (identify(fd, &cmd, 0U, CNS_IDENTIFY_CTRL, payload, LC_IN_BYTES) == 0 &&
+        parse_identify_controller(payload, LC_IN_BYTES, &ctrl) == 0)
+    {
+        ctrl_valid = true;
+    }
+    nsid = g_opt.nsid_set ? g_opt.nsid : DEFAULT_NSID;
+    if (ctrl_valid && ctrl.nn == 0U)
+    {
+        nsid = NSID_BROADCAST;
+    }
+
+    signal(SIGINT, watch_signal_handler);
+    signal(SIGTERM, watch_signal_handler);
+    INFO("Watch mode: sampling SMART every %ld s on %s (NSID %u); Ctrl-C to stop",
+         g_opt.watch_seconds, device, nsid);
+
+    while (!g_watch_stop)
+    {
+        struct smart_health smart;
+        struct health_thresholds thresholds;
+        struct health_assessment_ex assessment;
+        U32 diff;
+
+        sample++;
+        if (get_log_page(fd, &cmd, NVME_LID_SMART_HEALTH, nsid, payload,
+                         SMART_LOG_LEN, 0U) != 0 ||
+            parse_smart_health(payload, SMART_LOG_LEN, &smart) != 0)
+        {
+            ERROR("watch sample %ld: SMART fetch/parse failed", sample);
+            exec_error = true;
+            break;
+        }
+        thresholds.wctemp_kelvin = ctrl_valid ? ctrl.wctemp_kelvin : 0U;
+        thresholds.cctemp_kelvin = ctrl_valid ? ctrl.cctemp_kelvin : 0U;
+        if (assess_smart_health_ex(&smart, &thresholds,
+                                   ctrl_valid ? ctrl.tnvmcap : 0,
+                                   &assessment) != 0)
+        {
+            ERROR("watch sample %ld: SMART assessment failed", sample);
+            exec_error = true;
+            break;
+        }
+        last_verdict = assessment.base.verdict;
+        have_verdict = true;
+        append_history(device, nsid, &smart, &assessment.base);
+
+        diff = have_prev
+                   ? smart_watch_diff(&prev_smart, &prev_assessment, &smart,
+                                      &assessment.base, 5)
+                   : 0xFFFFFFFFU;
+        if (diff != 0U)
+        {
+            char stamp[32];
+
+            timestamp_utc(stamp, sizeof(stamp));
+            if (g_opt.json)
+            {
+                printf("{\"timestamp\":\"%s\",\"device\":", stamp);
+                json_write_escaped(stdout, device);
+                printf(",\"nsid\":%u,\"sample\":%ld,\"smart\":", nsid, sample);
+                print_smart_json(stdout, &smart, &assessment);
+                printf("}\n");
+                fflush(stdout);
+            }
+            else
+            {
+                printf("[INFO] %s sample %ld: verdict %s, temp %d C, spare %u%%, used %u%%, media errors ",
+                       stamp, sample, health_verdict_name(last_verdict),
+                       smart.composite_temp_celsius,
+                       (unsigned int)smart.available_spare_pct,
+                       (unsigned int)smart.percentage_used);
+                {
+                    char dec[64];
+
+                    format_u128(smart.media_errors, dec, sizeof(dec));
+                    printf("%s\n", dec);
+                }
+                if (have_prev && !g_opt.quiet)
+                {
+                    print_health_reasons_ex(stdout, &smart, &assessment);
+                }
+                fflush(stdout);
+            }
+        }
+        prev_smart = smart;
+        prev_assessment = assessment.base;
+        have_prev = true;
+
+        if (g_opt.watch_count > 0L && sample >= g_opt.watch_count)
+        {
+            break;
+        }
+        {
+            long slept = 0L;
+
+            while (slept < g_opt.watch_seconds && !g_watch_stop)
+            {
+                sleep(1U);
+                slept++;
+            }
+        }
+    }
+
+    close(fd);
+    INFO("Watch mode stopped after %ld samples", sample);
+    return exit_code_for(exec_error, have_verdict, last_verdict);
+}
+
+/* ------------------------------------------------------------------ */
+/* Device Self-test start (the only state-changing operation)          */
+/* ------------------------------------------------------------------ */
+
+static int run_self_test(const char *device)
+{
+    int fd;
+    struct nvme_passthru_cmd cmd;
+    char line[64];
+    int status;
+    U32 dw10;
+
+    /* Double confirmation gate: the explicit flag plus typing YES.
+     * Neither alone is enough, and there is no --yes bypass. */
+    if (!g_opt.destructive_ack)
+    {
+        ERROR("--self-test changes device state and requires "
+              "--i-understand-this-is-destructive plus interactive confirmation");
+        return exit_code_for(true, false, HEALTH_PASS);
+    }
+    if (!isatty(STDIN_FILENO))
+    {
+        /* The YES confirmation only counts as a human decision
+         * when a human can actually be typing it; piped stdin
+         * (echo YES | ...) must not satisfy the gate. */
+        ERROR("--self-test requires an interactive terminal for "
+              "confirmation; stdin is not a TTY");
+        return exit_code_for(true, false, HEALTH_PASS);
+    }
+    printf("This will start/abort a Device Self-test on %s (STC %d).\n",
+           device, g_opt.self_test_code);
+    printf("A self-test loads the device and an extended test can run for "
+           "a long time. Type YES to continue: ");
+    fflush(stdout);
+    if (fgets(line, sizeof(line), stdin) == NULL ||
+        strncmp(line, "YES", 3U) != 0)
+    {
+        ERROR("confirmation not received; self-test not started");
+        return exit_code_for(true, false, HEALTH_PASS);
+    }
+
+    fd = open(device, O_RDWR);
+    if (fd < 0)
+    {
+        ERROR("failed to open device '%s': %s", device, strerror(errno));
+        return exit_code_for(true, false, HEALTH_PASS);
+    }
+    dw10 = (U32)(g_opt.self_test_code & 0x0F);
+    status = send_admin_cmd(fd, &cmd, DEVICE_SELF_TEST_OPCODE, NSID_BROADCAST,
+                            NULL, 0U, dw10, 0U, 0U, 0U, 0U);
+    close(fd);
+    if (status != 0)
+    {
+        ERROR("Device Self-test command failed");
+        return exit_code_for(true, false, HEALTH_PASS);
+    }
+    INFO("Device Self-test command accepted (STC %d). Poll progress with a "
+         "normal run (Device Self-test log, LID 06h)", g_opt.self_test_code);
+    return exit_code_for(false, true, HEALTH_PASS);
+}
+
+/* ------------------------------------------------------------------ */
+/* Device enumeration                                                  */
+/* ------------------------------------------------------------------ */
+
+static int compare_strings(const void *a, const void *b)
+{
+    return strcmp((const char *)a, (const char *)b);
+}
+
+static int enumerate_devices(char (*devices)[64], int max_devices)
+{
+    DIR *dir;
+    struct dirent *entry;
+    int count = 0;
+
+    dir = opendir("/dev");
+    if (dir == NULL)
+    {
+        ERROR("failed to open /dev: %s", strerror(errno));
+        return -1;
+    }
+    while ((entry = readdir(dir)) != NULL)
+    {
+        const char *name = entry->d_name;
+        size_t i;
+
+        if (strncmp(name, "nvme", 4U) != 0 || name[4] == '\0')
+        {
+            continue;
+        }
+        for (i = 4U; name[i] != '\0'; i++)
+        {
+            if (!isdigit((unsigned char)name[i]))
+            {
+                break;
+            }
+        }
+        if (name[i] != '\0')
+        {
+            continue; /* namespace nodes (nvme0n1) and partitions: skip */
+        }
+        if (count < max_devices)
+        {
+            size_t name_len = strlen(name);
+
+            if (name_len > 58U)
+            {
+                continue;
+            }
+            memcpy(devices[count], "/dev/", 5U);
+            memcpy(devices[count] + 5U, name, name_len + 1U);
+        }
+        count++;
+    }
+    closedir(dir);
+    if (count > max_devices)
+    {
+        count = max_devices;
+    }
+    qsort(devices, (size_t)count, 64U, compare_strings);
+    return count;
+}
+
+/* ------------------------------------------------------------------ */
+/* Argument parsing                                                    */
+/* ------------------------------------------------------------------ */
+
+static void print_usage(const char *prog)
+{
+    fprintf(stderr,
+            "Usage: %s [options] <nvme-device> [bdf]\n"
+            "       %s [options] --all-devices\n"
+            "\n"
+            "Legacy form (unchanged):  %s /dev/nvme0n1 00:03.0\n"
+            "\n"
+            "Options:\n"
+            "  --json                 Emit one JSON object per device (schema in README)\n"
+            "  --quiet                Suppress [INFO] output; verdict and errors remain\n"
+            "  --verbose              Full Identify decode, supported log list, command list\n"
+            "  --namespace <nsid>     Namespace to check (default 1; alias --nsid)\n"
+            "  --all-namespaces       Check SMART for every active namespace\n"
+            "  --all-devices          Enumerate /dev/nvme* controllers and check each\n"
+            "  --no-extra-logs        Skip the extended log set (Error Info, FW Slot, ...)\n"
+            "  --history <file>       Append a trend record (CSV) per SMART sample\n"
+            "  --history-jsonl <file> Append trend records as JSON Lines instead\n"
+            "  --watch <seconds>      Poll SMART; print only on meaningful change\n"
+            "  --watch-count <n>      Stop watch mode after n samples (default: until Ctrl-C)\n"
+            "  --strict-exit-codes    Exit codes 0=OK 1=WARN 2=CRITICAL 3=error\n"
+            "                         (default legacy: 0=PASS 1=exec error 2=WARN 3=FAIL)\n"
+            "  --self-test <short|extended|abort>\n"
+            "                         Start/abort a Device Self-test (state-changing;\n"
+            "                         requires the flag below plus typing YES)\n"
+            "  --i-understand-this-is-destructive\n"
+            "                         Required acknowledgement for --self-test\n"
+            "  --version              Print version and exit\n"
+            "  -h, --help             This help\n"
+            "\n"
+            "Sanitize, Format NVM and firmware operations are not implemented\n"
+            "by design; this tool never issues them.\n",
+            prog, prog, prog);
+}
+
+static bool parse_u32_arg(const char *text, U32 *out)
+{
+    char *end = NULL;
+    unsigned long value;
+
+    if (text == NULL || *text == '\0')
+    {
+        return false;
+    }
+    value = strtoul(text, &end, 0);
+    if (end == text || *end != '\0' || value > 0xFFFFFFFFUL)
+    {
+        return false;
+    }
+    *out = (U32)value;
+    return true;
+}
+
+static bool parse_long_arg(const char *text, long *out)
+{
+    char *end = NULL;
+    long value;
+
+    if (text == NULL || *text == '\0')
+    {
+        return false;
+    }
+    value = strtol(text, &end, 10);
+    if (end == text || *end != '\0')
+    {
+        return false;
+    }
+    *out = value;
+    return true;
+}
+
+static int parse_args(int argc, char *argv[])
+{
+    int i;
+    int positional = 0;
+
+    memset(&g_opt, 0, sizeof(g_opt));
+    g_opt.extra_logs = true;
+    g_opt.history_format = HISTORY_FORMAT_CSV;
+    g_opt.self_test_code = -1;
+    g_opt.nsid = DEFAULT_NSID;
+
+    for (i = 1; i < argc; i++)
+    {
+        const char *arg = argv[i];
+
+        if (strcmp(arg, "--json") == 0)
+        {
+            g_opt.json = true;
+        }
+        else if (strcmp(arg, "--quiet") == 0)
+        {
+            g_opt.quiet = true;
+        }
+        else if (strcmp(arg, "--verbose") == 0)
+        {
+            g_opt.verbose = true;
+        }
+        else if (strcmp(arg, "--all-devices") == 0)
+        {
+            g_opt.all_devices = true;
+        }
+        else if (strcmp(arg, "--all-namespaces") == 0)
+        {
+            g_opt.all_namespaces = true;
+        }
+        else if (strcmp(arg, "--no-extra-logs") == 0)
+        {
+            g_opt.extra_logs = false;
+        }
+        else if (strcmp(arg, "--strict-exit-codes") == 0)
+        {
+            g_opt.strict_exit_codes = true;
+        }
+        else if (strcmp(arg, "--i-understand-this-is-destructive") == 0)
+        {
+            g_opt.destructive_ack = true;
+        }
+        else if (strcmp(arg, "--version") == 0)
+        {
+            printf("nvme_checker %s\n", NVME_CHECKER_VERSION);
+            return 1;
+        }
+        else if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0)
+        {
+            print_usage(argv[0]);
+            return 1;
+        }
+        else if (strcmp(arg, "--namespace") == 0 || strcmp(arg, "--nsid") == 0)
+        {
+            if (i + 1 >= argc || !parse_u32_arg(argv[i + 1], &g_opt.nsid) ||
+                g_opt.nsid == 0U)
+            {
+                ERROR("--namespace requires a non-zero NSID");
+                return -1;
+            }
+            g_opt.nsid_set = true;
+            i++;
+        }
+        else if (strcmp(arg, "--history") == 0)
+        {
+            if (i + 1 >= argc)
+            {
+                ERROR("--history requires a file path");
+                return -1;
+            }
+            g_opt.history_path = argv[++i];
+            g_opt.history_format = HISTORY_FORMAT_CSV;
+        }
+        else if (strcmp(arg, "--history-jsonl") == 0)
+        {
+            if (i + 1 >= argc)
+            {
+                ERROR("--history-jsonl requires a file path");
+                return -1;
+            }
+            g_opt.history_path = argv[++i];
+            g_opt.history_format = HISTORY_FORMAT_JSONL;
+        }
+        else if (strcmp(arg, "--watch") == 0)
+        {
+            if (i + 1 >= argc || !parse_long_arg(argv[i + 1], &g_opt.watch_seconds) ||
+                g_opt.watch_seconds <= 0L)
+            {
+                ERROR("--watch requires a positive interval in seconds");
+                return -1;
+            }
+            i++;
+        }
+        else if (strcmp(arg, "--watch-count") == 0)
+        {
+            if (i + 1 >= argc || !parse_long_arg(argv[i + 1], &g_opt.watch_count) ||
+                g_opt.watch_count <= 0L)
+            {
+                ERROR("--watch-count requires a positive sample count");
+                return -1;
+            }
+            i++;
+        }
+        else if (strcmp(arg, "--self-test") == 0)
+        {
+            const char *mode;
+
+            if (i + 1 >= argc)
+            {
+                ERROR("--self-test requires short, extended, or abort");
+                return -1;
+            }
+            mode = argv[++i];
+            if (strcmp(mode, "short") == 0)
+            {
+                g_opt.self_test_code = 1;
+            }
+            else if (strcmp(mode, "extended") == 0)
+            {
+                g_opt.self_test_code = 2;
+            }
+            else if (strcmp(mode, "abort") == 0)
+            {
+                g_opt.self_test_code = 15;
+            }
+            else
+            {
+                ERROR("--self-test requires short, extended, or abort");
+                return -1;
+            }
+        }
+        else if (strcmp(arg, "--sanitize") == 0 || strcmp(arg, "--format") == 0 ||
+                 strcmp(arg, "--firmware") == 0)
+        {
+            ERROR("%s is not implemented by design: NVMeChecker never issues "
+                  "destructive commands. Use nvme-cli under change control instead",
+                  arg);
+            return -1;
+        }
+        else if (arg[0] == '-' && arg[1] != '\0')
+        {
+            ERROR("unknown option: %s", arg);
+            return -1;
+        }
+        else if (positional == 0)
+        {
+            g_opt.device = arg;
+            positional++;
+        }
+        else if (positional == 1)
+        {
+            g_opt.bdf = arg;
+            positional++;
+        }
+        else
+        {
+            ERROR("unexpected extra argument: %s", arg);
+            return -1;
+        }
+    }
+
+    if (!g_opt.all_devices && g_opt.device == NULL)
+    {
+        ERROR("no device given (pass a device path or --all-devices)");
+        return -1;
+    }
+    if (g_opt.all_devices && g_opt.device != NULL)
+    {
+        ERROR("--all-devices cannot be combined with a device path");
+        return -1;
+    }
+    if (g_opt.self_test_code >= 0 && g_opt.all_devices)
+    {
+        ERROR("--self-test requires an explicit single device");
+        return -1;
+    }
+    if (g_opt.watch_seconds > 0L && g_opt.all_devices)
+    {
+        ERROR("--watch requires an explicit single device");
+        return -1;
+    }
+    return 0;
+}
+
+int main(int argc, char *argv[])
+{
+    int parse_result;
+    struct device_result result;
+    bool exec_error = false;
+    bool have_verdict = false;
+    enum health_verdict worst = HEALTH_PASS;
+    int final_code;
+
+    parse_result = parse_args(argc, argv);
+    if (parse_result > 0)
+    {
+        return 0; /* --help / --version already printed */
+    }
+    if (parse_result < 0)
+    {
+        print_usage(argv[0]);
+        return exit_code_for(true, false, HEALTH_PASS);
+    }
+
+    if (g_opt.self_test_code >= 0)
+    {
+        return run_self_test(g_opt.device);
+    }
+    if (g_opt.watch_seconds > 0L)
+    {
+        return run_watch(g_opt.device);
+    }
+
+    if (g_opt.all_devices)
+    {
+        static char devices[64][64];
+        int count;
+        int i;
+
+        count = enumerate_devices(devices, 64);
+        if (count < 0)
+        {
+            return exit_code_for(true, false, HEALTH_PASS);
+        }
+        if (count == 0)
+        {
+            ERROR("no NVMe controllers found under /dev (looked for /dev/nvme<N>)");
+            return exit_code_for(true, false, HEALTH_PASS);
+        }
+        INFO("Found %d NVMe controller(s)", count);
+        if (g_opt.json)
+        {
+            printf("[");
+        }
+        for (i = 0; i < count; i++)
+        {
+            check_device(devices[i], &result);
+            if (result.exec_error)
+            {
+                exec_error = true;
+            }
+            if (result.have_verdict)
+            {
+                if (!have_verdict || result.verdict > worst)
+                {
+                    worst = result.verdict;
+                }
+                have_verdict = true;
+            }
+            if (g_opt.json)
+            {
+                if (i > 0)
+                {
+                    printf(",");
+                }
+                print_device_json(devices[i], &result);
+            }
+            else if (g_opt.quiet)
+            {
+                printf("%s: %s\n", devices[i],
+                       result.exec_error ? "ERROR"
+                                         : health_verdict_name(result.verdict));
+            }
+        }
+        if (g_opt.json)
+        {
+            printf("]\n");
+        }
+    }
+    else
+    {
+        check_device(g_opt.device, &result);
+        exec_error = result.exec_error;
+        have_verdict = result.have_verdict;
+        worst = result.verdict;
+        if (g_opt.json)
+        {
+            print_device_json(g_opt.device, &result);
+            printf("\n");
+        }
+        else if (g_opt.quiet)
+        {
+            printf("%s: %s\n", g_opt.device,
+                   exec_error ? "ERROR" : health_verdict_name(worst));
+        }
+    }
+
+    final_code = exit_code_for(exec_error, have_verdict, worst);
+    if (!g_opt.json && !g_opt.quiet)
+    {
+        if (exec_error || !have_verdict)
+        {
+            INFO("Overall result: execution error (exit code %d); checks are incomplete",
+                 final_code);
+        }
+        else
+        {
+            INFO("Overall result: health %s (exit code %d)",
+                 health_verdict_name(worst), final_code);
+        }
+    }
+    return final_code;
 }
