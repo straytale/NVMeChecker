@@ -35,7 +35,7 @@ static void put_le64(U8 *buf, size_t off, U64 v)
     }
 }
 
-static void put_le128(U8 *buf, size_t off, unsigned __int128 v)
+static void put_le128(U8 *buf, size_t off, u128_t v)
 {
     unsigned int i;
     for (i = 0U; i < 16U; i++)
@@ -166,5 +166,134 @@ int main(void)
         return 1;
     }
     print_ocp_smart_ext(stdout, &ocp);
+
+    /* Extended health assessment with device thresholds + estimates. */
+    {
+        struct health_thresholds thresholds;
+        struct health_assessment_ex assessment_ex;
+
+        thresholds.wctemp_kelvin = 273U + 80U;
+        thresholds.cctemp_kelvin = 273U + 90U;
+        if (assess_smart_health_ex(&smart, &thresholds, 1000000000000ULL,
+                                   &assessment_ex) != 0)
+        {
+            fprintf(stderr, "extended assessment demo failed\n");
+            return 1;
+        }
+        print_health_reasons_ex(stdout, &smart, &assessment_ex);
+        print_health_estimates(stdout, &assessment_ex);
+
+        printf("[INFO] --- JSON output (same synthetic SMART data) ---\n");
+        print_smart_json(stdout, &smart, &assessment_ex);
+        printf("\n");
+    }
+
+    /* Identify Controller / Namespace. */
+    {
+        static U8 ctrl_buf[IDENTIFY_CTRL_LEN];
+        static U8 ns_buf[IDENTIFY_NS_LEN];
+        struct identify_controller ctrl;
+        struct identify_namespace ns;
+
+        memset(ctrl_buf, 0, sizeof(ctrl_buf));
+        put_le16(ctrl_buf, 0, 0x1B36U);
+        put_le16(ctrl_buf, 2, 0x1B36U);
+        memcpy(&ctrl_buf[4], "SYNTHETIC12345678   ", 20U);
+        memcpy(&ctrl_buf[24], "Synthetic NVMe Ctrl                     ", 40U);
+        memcpy(&ctrl_buf[64], "FW2.0   ", 8U);
+        ctrl_buf[77] = 6U;
+        put_le16(ctrl_buf, 78, 1U);
+        put_le32(ctrl_buf, 80, 0x00020000U);
+        ctrl_buf[111] = 1U;
+        put_le16(ctrl_buf, 266, 273U + 80U);
+        put_le16(ctrl_buf, 268, 273U + 90U);
+        put_le128(ctrl_buf, 280, 1000000000000ULL);
+        put_le128(ctrl_buf, 296, 250000000000ULL);
+        put_le32(ctrl_buf, 516, 1U);
+        memcpy(&ctrl_buf[768], "nqn.2026-12.example:synthetic", 29U);
+        if (parse_identify_controller(ctrl_buf, sizeof(ctrl_buf), &ctrl) != 0)
+        {
+            fprintf(stderr, "Identify Controller demo parse failed\n");
+            return 1;
+        }
+        print_identify_controller(stdout, &ctrl, false);
+
+        memset(ns_buf, 0, sizeof(ns_buf));
+        put_le64(ns_buf, 0, 244140625ULL); /* 1 TB / 4096 */
+        put_le64(ns_buf, 8, 244140625ULL);
+        put_le64(ns_buf, 16, 1000000ULL);
+        ns_buf[25] = 1U;
+        ns_buf[26] = 1U;
+        put_le128(ns_buf, 48, 1000000000000ULL);
+        put_le16(ns_buf, 128, 0U); ns_buf[130] = 9U;
+        put_le16(ns_buf, 132, 0U); ns_buf[134] = 12U;
+        if (parse_identify_namespace(ns_buf, sizeof(ns_buf), &ns) != 0)
+        {
+            fprintf(stderr, "Identify Namespace demo parse failed\n");
+            return 1;
+        }
+        print_identify_namespace(stdout, 1U, &ns, false);
+    }
+
+    /* Error Information, Firmware Slots, Self-test, Sanitize Status. */
+    {
+        U8 log_buf[1024];
+        struct error_info_log elog;
+        struct fw_slot_info fw;
+        struct device_self_test_log dst;
+        struct sanitize_status ss;
+
+        memset(log_buf, 0, sizeof(log_buf));
+        put_le64(log_buf, 0, 5U);
+        put_le16(log_buf, 8, 1U);
+        put_le16(log_buf, 10, 42U);
+        put_le16(log_buf, 12, (U16)((0x02U << 1U) | 1U));
+        put_le16(log_buf, 14, (U16)((10U << 8U) | 3U));
+        put_le64(log_buf, 16, 123456ULL);
+        put_le32(log_buf, 24, 1U);
+        if (parse_error_info_log(log_buf, 512U, &elog) != 0)
+        {
+            fprintf(stderr, "Error Info demo parse failed\n");
+            return 1;
+        }
+        print_error_info_log(stdout, &elog);
+
+        memset(log_buf, 0, sizeof(log_buf));
+        log_buf[0] = (U8)(2U | (3U << 4U));
+        memcpy(&log_buf[8], "FW1.0   ", 8U);
+        memcpy(&log_buf[16], "FW2.0   ", 8U);
+        memcpy(&log_buf[24], "FW3.0   ", 8U);
+        if (parse_fw_slot_info(log_buf, FW_SLOT_INFO_LEN, &fw) != 0)
+        {
+            fprintf(stderr, "FW Slot demo parse failed\n");
+            return 1;
+        }
+        print_fw_slot_info(stdout, &fw);
+
+        memset(log_buf, 0, sizeof(log_buf));
+        log_buf[4] = (U8)(1U << 4U); /* short test, completed OK */
+        put_le64(log_buf, 8, 8000U);
+        put_le32(log_buf, 16, 1U);
+        if (parse_device_self_test(log_buf, DEVICE_SELF_TEST_LEN, &dst) != 0)
+        {
+            fprintf(stderr, "Self-test demo parse failed\n");
+            return 1;
+        }
+        print_device_self_test(stdout, &dst);
+
+        memset(log_buf, 0, sizeof(log_buf));
+        put_le16(log_buf, 0, 65535U);
+        put_le16(log_buf, 2, 1U);
+        put_le32(log_buf, 8, 3600U);
+        put_le32(log_buf, 12, 600U);
+        put_le32(log_buf, 16, 60U);
+        if (parse_sanitize_status(log_buf, SANITIZE_STATUS_LEN, &ss) != 0)
+        {
+            fprintf(stderr, "Sanitize Status demo parse failed\n");
+            return 1;
+        }
+        print_sanitize_status(stdout, &ss);
+    }
     return 0;
 }
+
